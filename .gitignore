@@ -1,0 +1,7 @@
+.env
+token.json
+credentials.json
+*.pdf
+__pycache__/
+data/
+unknown_formats/

@@ -1,0 +1,109 @@
+from email.utils import parsedate_to_datetime
+
+from investplan import db, gmail_client
+from investplan.corporate_actions.cdsl import parse_demat_transactions_email
+from investplan.corporate_actions.kfintech_cost_basis import parse_cost_basis_email
+from investplan.corporate_actions.matcher import build_corporate_actions
+from investplan.corporate_actions.zerodha_alerts import classify_alert
+
+CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
+ZERODHA_ALERTS_QUERY = "from:alerts@mailer.zerodha.com"
+KFINTECH_QUERY = "from:kfintech.com"
+
+# Hardcoded to you for now — same stage-1 scoping as pipeline.py.
+USER_ID = 1
+
+
+def _email_date(headers):
+    return parsedate_to_datetime(headers["Date"]).date()
+
+
+def _fetch_cdsl_events(service):
+    message_ids = gmail_client.search_all(service, CDSL_QUERY)
+    print(f"Found {len(message_ids)} CDSL demat-transaction emails")
+    events = []
+    for i, mid in enumerate(message_ids, 1):
+        headers, plain, html = gmail_client.get_message_body(service, mid)
+        for event in parse_demat_transactions_email(html or plain or ""):
+            event["message_id"] = mid
+            events.append(event)
+        if i % 50 == 0:
+            print(f"  ...{i}/{len(message_ids)} CDSL emails parsed")
+    print(f"  {len(events)} individual debit/credit rows extracted")
+    return events
+
+
+def _fetch_classifications(service):
+    message_ids = gmail_client.search_all(service, ZERODHA_ALERTS_QUERY)
+    print(f"Found {len(message_ids)} Zerodha alert emails")
+    classifications = []
+    for mid in message_ids:
+        headers, plain, html = gmail_client.get_message_body(service, mid)
+        classification = classify_alert(headers.get("Subject", ""), html or plain or "")
+        if classification:
+            classification["message_id"] = mid
+            classification["alert_date"] = _email_date(headers)
+            classifications.append(classification)
+    print(f"  {len(classifications)} were actionable corporate-action confirmations")
+    return classifications
+
+
+def _fetch_cost_basis_entries(service):
+    message_ids = gmail_client.search_all(service, KFINTECH_QUERY)
+    print(f"Found {len(message_ids)} KFintech emails (scanning for cost-basis notices)")
+    entries = []
+    for mid in message_ids:
+        headers, plain, html = gmail_client.get_message_body(service, mid)
+        for entry in parse_cost_basis_email(plain or html or ""):
+            entry["message_id"] = mid
+            entries.append(entry)
+    print(f"  {len(entries)} cost-basis allocation rows found")
+    return entries
+
+
+def run():
+    service = gmail_client.get_service()
+
+    cdsl_events = _fetch_cdsl_events(service)
+    classifications = _fetch_classifications(service)
+    cost_basis_entries = _fetch_cost_basis_entries(service)
+
+    conn = db.connect()
+    transactions = db.get_transactions_for_user(conn, USER_ID)
+
+    matched, unmatched, cost_basis_rows = build_corporate_actions(
+        cdsl_events, classifications, transactions, cost_basis_entries
+    )
+
+    # corporate_actions has a composite FK to source_documents(user_id, id) —
+    # record each referenced CDSL email before inserting rows against it.
+    seen_docs = set()
+    for row in matched:
+        mid = row["source_message_id"]
+        if mid not in seen_docs:
+            db.record_source_document(
+                conn, USER_ID, mid, "cdsl_demat_alert", None, row["date"], row["date"], "parsed",
+            )
+            seen_docs.add(mid)
+
+    db.insert_corporate_actions(conn, USER_ID, matched)
+    db.insert_cost_basis(conn, cost_basis_rows)
+    conn.commit()
+    conn.close()
+
+    print("\n=== SUMMARY ===")
+    print(f"Matched corporate actions: {len(matched)}")
+    for m in sorted(matched, key=lambda r: r["date"]):
+        print(f"  {m['date']} {m['isin']} {m['action_type']:10s} {m['quantity_delta']:>8.1f}  {m['description']}")
+
+    print(f"\nCost-basis allocations recorded: {len(cost_basis_rows)}")
+    for c in cost_basis_rows:
+        print(f"  {c['isin']}: {c['pct']}%")
+
+    print(f"\nUnmatched CDSL events (flagged for manual review, not inserted): {len(unmatched)}")
+    for u in sorted(unmatched, key=lambda e: e["event_datetime"]):
+        print(f"  {u['event_datetime'].date()} {u['isin']} {u['side']:6s} {u['quantity']:>8.1f}  {u['company_name']}")
+
+
+if __name__ == "__main__":
+    run()

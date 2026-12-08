@@ -13,3 +13,9 @@ CREATE TABLE pending_ingestions (
 );
 
 CREATE INDEX idx_pending_ingestions_status ON pending_ingestions (status);
+
+-- Every other table grants these two roles explicitly; a new table doesn't
+-- inherit that automatically and silently denies the app at runtime
+-- otherwise (hit exactly this running the worker for the first time).
+GRANT ALL ON pending_ingestions TO investplan_app, investplan_service;
+GRANT ALL ON pending_ingestions_id_seq TO investplan_app, investplan_service;

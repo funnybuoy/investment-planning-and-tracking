@@ -20,6 +20,25 @@ def get_service(token_path="token.json"):
     return build("gmail", "v1", credentials=creds)
 
 
+def get_service_for_user(refresh_token: str, client_id: str, client_secret: str,
+                          token_uri: str = "https://oauth2.googleapis.com/token"):
+    """
+    Builds a service straight from a DB-stored refresh token — for any user
+    onboarded through the web OAuth flow, where there's no per-user local
+    token.json (that file only ever holds one account's credentials, which
+    is exactly the limitation the web flow exists to get past). The
+    client_id/secret must be the ones that issued this refresh_token — a
+    refresh token minted under one OAuth client can't be refreshed with a
+    different client's credentials.
+    """
+    creds = Credentials(
+        token=None, refresh_token=refresh_token, token_uri=token_uri,
+        client_id=client_id, client_secret=client_secret, scopes=SCOPES,
+    )
+    creds.refresh(Request())
+    return build("gmail", "v1", credentials=creds)
+
+
 def _execute_with_retry(request, retries=5):
     """
     Runs a googleapiclient request's .execute(), retrying with backoff on

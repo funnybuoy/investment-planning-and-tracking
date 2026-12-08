@@ -238,8 +238,11 @@ def _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc):
     return final_by_doc
 
 
-def run():
-    service = gmail_client.get_service()
+def run(user_id=None, service=None):
+    global USER_ID
+    if user_id is not None:
+        USER_ID = user_id
+    service = service or gmail_client.get_service()
 
     cdsl_mf_events, all_cdsl_events = _fetch_cdsl_mf_events(service)
     resolve_isin, isin_tokens, date_range_by_isin = build_fund_resolver(all_cdsl_events)

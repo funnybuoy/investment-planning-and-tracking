@@ -2,6 +2,7 @@ import os
 
 import psycopg2
 import psycopg2.extras
+from cryptography.fernet import Fernet
 
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -13,6 +14,15 @@ def _load_env():
             if "=" in line:
                 k, v = line.strip().split("=", 1)
                 os.environ.setdefault(k, v)
+
+
+def _fernet() -> Fernet:
+    # Encrypts gmail_credentials.refresh_token at rest — fine to skip while
+    # the only row in that table is the account owner's own token, but a
+    # real requirement the moment a second (real, non-owner) person's Gmail
+    # refresh token lands in this database.
+    _load_env()
+    return Fernet(os.environ["GMAIL_TOKEN_ENCRYPTION_KEY"].encode())
 
 
 def connect():
@@ -87,14 +97,77 @@ def upsert_identity(conn, provider: str, provider_identifier: str, email: str, d
 
 
 def upsert_gmail_credentials(conn, user_id: int, refresh_token: str):
+    encrypted = _fernet().encrypt(refresh_token.encode()).decode()
     with conn.cursor() as cur:
         cur.execute(
             """INSERT INTO gmail_credentials (user_id, refresh_token)
                VALUES (%s, %s)
                ON CONFLICT (user_id) DO UPDATE SET refresh_token = EXCLUDED.refresh_token, granted_at = now()""",
-            (user_id, refresh_token),
+            (user_id, encrypted),
         )
         conn.commit()
+
+
+def get_gmail_refresh_token(conn, user_id: int) -> str | None:
+    with conn.cursor() as cur:
+        cur.execute("SELECT refresh_token FROM gmail_credentials WHERE user_id = %s", (user_id,))
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return _fernet().decrypt(row[0].encode()).decode()
+
+
+def enqueue_ingestion(conn, user_id: int) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO pending_ingestions (user_id) VALUES (%s) RETURNING id",
+            (user_id,),
+        )
+        ingestion_id = cur.fetchone()[0]
+        conn.commit()
+        return ingestion_id
+
+
+def claim_next_pending_ingestion(conn):
+    """Atomically claims one pending row (FOR UPDATE SKIP LOCKED, so a second
+    worker tick started before the first finishes can't double-claim it) and
+    marks it running. Returns (ingestion_id, user_id) or None."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """SELECT id, user_id FROM pending_ingestions
+               WHERE status = 'pending' ORDER BY requested_at LIMIT 1 FOR UPDATE SKIP LOCKED"""
+        )
+        row = cur.fetchone()
+        if row is None:
+            conn.commit()
+            return None
+        ingestion_id, user_id = row
+        cur.execute(
+            "UPDATE pending_ingestions SET status = 'running', started_at = now() WHERE id = %s",
+            (ingestion_id,),
+        )
+        conn.commit()
+        return ingestion_id, user_id
+
+
+def finish_ingestion(conn, ingestion_id: int, status: str, error_message: str | None = None):
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE pending_ingestions SET status = %s, error_message = %s, finished_at = now() WHERE id = %s",
+            (status, error_message, ingestion_id),
+        )
+        conn.commit()
+
+
+def get_ingestion_status(conn, user_id: int) -> dict | None:
+    with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+        cur.execute(
+            "SELECT status, error_message, requested_at, finished_at FROM pending_ingestions "
+            "WHERE user_id = %s ORDER BY requested_at DESC LIMIT 1",
+            (user_id,),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
 
 
 def record_source_document(conn, user_id, doc_id, document_type, format_detected, period_start, period_end, status, error_message=None):

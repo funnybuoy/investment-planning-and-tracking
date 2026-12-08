@@ -35,8 +35,11 @@ def _write_result(message_id, status, error_message, transactions):
                 raise
 
 
-def run():
-    service = gmail_client.get_service()
+def run(user_id=None, service=None):
+    global USER_ID
+    if user_id is not None:
+        USER_ID = user_id
+    service = service or gmail_client.get_service()
 
     conn = db.connect()
     with conn.cursor() as cur:

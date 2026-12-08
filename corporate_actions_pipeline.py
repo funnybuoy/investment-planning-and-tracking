@@ -63,8 +63,11 @@ def _fetch_cost_basis_entries(service):
     return entries
 
 
-def run():
-    service = gmail_client.get_service()
+def run(user_id=None, service=None):
+    global USER_ID
+    if user_id is not None:
+        USER_ID = user_id
+    service = service or gmail_client.get_service()
 
     cdsl_events = _fetch_cdsl_events(service)
     classifications = _fetch_classifications(service)

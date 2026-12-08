@@ -60,7 +60,10 @@ def _write_result(message_id, format_name, trade_date, status, error_message, tr
             # one retry with a fresh connection
 
 
-def run():
+def run(user_id=None, service=None):
+    global USER_ID
+    if user_id is not None:
+        USER_ID = user_id
     _load_env()
     pan = os.environ["ZERODHA_PAN"]
     os.makedirs(RAW_DIR, exist_ok=True)
@@ -72,7 +75,7 @@ def run():
     conn.close()
     query = _build_query(client_code)
 
-    service = gmail_client.get_service()
+    service = service or gmail_client.get_service()
     message_ids = gmail_client.search_all(service, query)
     print(f"Found {len(message_ids)} contract note emails for client code {client_code}")
 

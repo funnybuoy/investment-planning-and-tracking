@@ -52,14 +52,15 @@ def _write_result(message_id, document_type, status, error_message, transactions
 def _fetch_cdsl_mf_events(service):
     cdsl_ids = gmail_client.search_all(service, CDSL_QUERY)
     print(f"Fetching {len(cdsl_ids)} CDSL emails...")
+    bodies, errors = gmail_client.get_message_bodies_parallel(service, cdsl_ids, max_workers=10)
+    if errors:
+        raise next(iter(errors.values()))
     events = []
-    for i, mid in enumerate(cdsl_ids, 1):
-        headers, plain, html = gmail_client.get_message_body(service, mid)
+    for mid in cdsl_ids:
+        _headers, plain, html = bodies[mid]
         for e in parse_demat_transactions_email(html or plain or ""):
             e["message_id"] = mid
             events.append(e)
-        if i % 50 == 0:
-            print(f"  ...{i}/{len(cdsl_ids)}")
     deduped = dedupe_events(events)
     print(f"  {len(events)} CDSL events ({len(events) - len(deduped)} exact duplicates removed)")
     mf_events = [e for e in deduped if e["isin"].startswith("INF")]
@@ -93,6 +94,7 @@ def _fetch_coin_allotments(service, resolve_isin, isin_tokens, date_range_by_isi
     """Two-pass: resolve by fund name first, then retry failures via folio_no."""
     ids = gmail_client.search_all(service, ALLOTMENT_QUERY)
     print(f"\nFound {len(ids)} Allotment Report emails")
+    bodies, fetch_errors = gmail_client.get_message_bodies_parallel(service, ids, max_workers=10)
 
     per_doc = {}  # message_id -> (transactions, charges_list)
     folio_to_isins = {}  # folio_no -> set of isins seen under it (can be >1 — see parser docstring)
@@ -100,8 +102,12 @@ def _fetch_coin_allotments(service, resolve_isin, isin_tokens, date_range_by_isi
     failures = []
 
     for i, mid in enumerate(ids, 1):
+        if mid in fetch_errors:
+            failures.append((mid, str(fetch_errors[mid])))
+            print(f"[allotment {i}/{len(ids)}] {mid}: ERROR — {fetch_errors[mid]}")
+            continue
         try:
-            headers, plain, html = gmail_client.get_message_body(service, mid)
+            headers, plain, html = bodies[mid]
             transactions, charges_list, unresolved, resolved_folios = parse_allotment_report(
                 html or plain or "", mid, resolve_isin
             )
@@ -141,14 +147,19 @@ def _fetch_coin_allotments(service, resolve_isin, isin_tokens, date_range_by_isi
 def _fetch_coin_redemptions(service, resolve_isin):
     ids = gmail_client.search_all(service, REDEMPTION_QUERY)
     print(f"\nFound {len(ids)} Redemption report emails")
+    bodies, fetch_errors = gmail_client.get_message_bodies_parallel(service, ids, max_workers=10)
 
     per_doc = {}
     unresolved_funds = []
     failures = []
 
     for i, mid in enumerate(ids, 1):
+        if mid in fetch_errors:
+            failures.append((mid, str(fetch_errors[mid])))
+            print(f"[redemption {i}/{len(ids)}] {mid}: ERROR — {fetch_errors[mid]}")
+            continue
         try:
-            headers, plain, html = gmail_client.get_message_body(service, mid)
+            headers, plain, html = bodies[mid]
             subject = headers.get("Subject", "")
             transactions, charges_list, unresolved = parse_redemption_report(
                 subject, html or plain or "", mid, resolve_isin

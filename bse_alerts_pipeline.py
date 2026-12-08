@@ -60,12 +60,13 @@ def run(user_id=None, service=None):
     cdsl_ids = gmail_client.search_all(service, CDSL_QUERY)
     print(f"Fetching {len(cdsl_ids)} CDSL emails to build the company-name resolver...")
     mark(f"START fetch {len(cdsl_ids)} CDSL emails")
+    bodies, errors = gmail_client.get_message_bodies_parallel(service, cdsl_ids, max_workers=10)
+    if errors:
+        raise next(iter(errors.values()))
     cdsl_events = []
-    for i, mid in enumerate(cdsl_ids, 1):
-        headers, plain, html = gmail_client.get_message_body(service, mid)
+    for mid in cdsl_ids:
+        _headers, plain, html = bodies[mid]
         cdsl_events.extend(parse_demat_transactions_email(html or plain or ""))
-        if i % 50 == 0:
-            print(f"  ...{i}/{len(cdsl_ids)}")
     mark("END   fetch CDSL emails")
     cdsl_events = dedupe_events(cdsl_events)
     print(f"  {len(cdsl_events)} CDSL events loaded (after deduplication)")
@@ -75,6 +76,7 @@ def run(user_id=None, service=None):
     alert_ids = gmail_client.search_all(service, BSE_QUERY)
     print(f"\nFound {len(alert_ids)} BSE trade alert emails")
     mark(f"START fetch {len(alert_ids)} BSE trade alert emails")
+    bodies, fetch_errors = gmail_client.get_message_bodies_parallel(service, alert_ids, max_workers=10)
 
     total_transactions = 0
     total_duplicates = 0.0
@@ -82,8 +84,13 @@ def run(user_id=None, service=None):
     unresolved_companies = {}
 
     for i, mid in enumerate(alert_ids, 1):
+        if mid in fetch_errors:
+            _write_result(mid, "error", str(fetch_errors[mid]), [])
+            failures.append((mid, str(fetch_errors[mid])))
+            print(f"[{i}/{len(alert_ids)}] {mid}: ERROR — {fetch_errors[mid]}")
+            continue
         try:
-            headers, plain, html = gmail_client.get_message_body(service, mid)
+            headers, plain, html = bodies[mid]
             parsed, unresolved = parse_bse_trade_alert(html or plain or "", mid, resolve_isin)
 
             transactions = []

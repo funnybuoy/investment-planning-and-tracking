@@ -22,14 +22,15 @@ def _email_date(headers):
 def _fetch_cdsl_events(service):
     message_ids = gmail_client.search_all(service, CDSL_QUERY)
     print(f"Found {len(message_ids)} CDSL demat-transaction emails")
+    bodies, errors = gmail_client.get_message_bodies_parallel(service, message_ids, max_workers=10)
+    if errors:
+        raise next(iter(errors.values()))
     events = []
-    for i, mid in enumerate(message_ids, 1):
-        headers, plain, html = gmail_client.get_message_body(service, mid)
+    for mid in message_ids:
+        _headers, plain, html = bodies[mid]
         for event in parse_demat_transactions_email(html or plain or ""):
             event["message_id"] = mid
             events.append(event)
-        if i % 50 == 0:
-            print(f"  ...{i}/{len(message_ids)} CDSL emails parsed")
     deduped = dedupe_events(events)
     print(f"  {len(events)} individual debit/credit rows extracted "
           f"({len(events) - len(deduped)} exact duplicates removed)")
@@ -39,9 +40,12 @@ def _fetch_cdsl_events(service):
 def _fetch_classifications(service):
     message_ids = gmail_client.search_all(service, ZERODHA_ALERTS_QUERY)
     print(f"Found {len(message_ids)} Zerodha alert emails")
+    bodies, errors = gmail_client.get_message_bodies_parallel(service, message_ids, max_workers=10)
+    if errors:
+        raise next(iter(errors.values()))
     classifications = []
     for mid in message_ids:
-        headers, plain, html = gmail_client.get_message_body(service, mid)
+        headers, plain, html = bodies[mid]
         classification = classify_alert(headers.get("Subject", ""), html or plain or "")
         if classification:
             classification["message_id"] = mid
@@ -54,9 +58,12 @@ def _fetch_classifications(service):
 def _fetch_cost_basis_entries(service):
     message_ids = gmail_client.search_all(service, KFINTECH_QUERY)
     print(f"Found {len(message_ids)} KFintech emails (scanning for cost-basis notices)")
+    bodies, errors = gmail_client.get_message_bodies_parallel(service, message_ids, max_workers=10)
+    if errors:
+        raise next(iter(errors.values()))
     entries = []
     for mid in message_ids:
-        headers, plain, html = gmail_client.get_message_body(service, mid)
+        _headers, plain, html = bodies[mid]
         for entry in parse_cost_basis_email(plain or html or ""):
             entry["message_id"] = mid
             entries.append(entry)

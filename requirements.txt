@@ -1,5 +1,5 @@
 psycopg2-binary
--e /Users/karan/Documents/ledger-parsers
+-e /Users/karan/Documents/track-wealthcompass/ledger_parsers
 pikepdf
 pdfplumber
 google-auth-oauthlib

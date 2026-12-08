@@ -4,8 +4,8 @@ from dataclasses import replace
 import psycopg2
 
 from investplan import db, gmail_client
-from investplan.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
-from investplan.smallcase.parser import build_ticker_resolver, parse_order_email, smallcase_name
+from ledger_parsers.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
+from ledger_parsers.smallcase.parser import build_ticker_resolver, parse_order_email, smallcase_name
 
 CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
 SMALLCASE_QUERY = 'from:notifications@smallcase.com subject:"Your smallcase order for"'

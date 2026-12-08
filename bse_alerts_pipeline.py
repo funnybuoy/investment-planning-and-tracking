@@ -4,8 +4,8 @@ from dataclasses import replace
 import psycopg2
 
 from investplan import db, gmail_client
-from investplan.bse_alerts import build_company_resolver, parse_bse_trade_alert
-from investplan.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
+from ledger_parsers.bse_alerts import build_company_resolver, parse_bse_trade_alert
+from ledger_parsers.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
 
 CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
 BSE_QUERY = 'from:mgrpt@bseindia.in subject:"Details of your BSE trade"'

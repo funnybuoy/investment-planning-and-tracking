@@ -4,9 +4,9 @@ import pdfplumber
 import psycopg2
 
 from investplan import db, gmail_client
-from investplan.parsers.base import UnknownFormatError
-from investplan.parsers.charges import parse_document_charges
-from investplan.parsers.registry import parse_contract_note
+from ledger_parsers.parsers.base import UnknownFormatError
+from ledger_parsers.parsers.charges import parse_document_charges
+from ledger_parsers.parsers.registry import parse_contract_note
 
 
 def _build_query(client_code: str) -> str:

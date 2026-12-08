@@ -1,10 +1,10 @@
 from email.utils import parsedate_to_datetime
 
 from investplan import db, gmail_client
-from investplan.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
-from investplan.corporate_actions.kfintech_cost_basis import parse_cost_basis_email
-from investplan.corporate_actions.matcher import build_corporate_actions
-from investplan.corporate_actions.zerodha_alerts import classify_alert
+from ledger_parsers.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
+from ledger_parsers.corporate_actions.kfintech_cost_basis import parse_cost_basis_email
+from ledger_parsers.corporate_actions.matcher import build_corporate_actions
+from ledger_parsers.corporate_actions.zerodha_alerts import classify_alert
 
 CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
 ZERODHA_ALERTS_QUERY = "from:alerts@mailer.zerodha.com"

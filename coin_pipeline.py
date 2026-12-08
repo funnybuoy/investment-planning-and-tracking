@@ -3,14 +3,14 @@ from datetime import datetime
 import psycopg2
 
 from investplan import db, gmail_client
-from investplan.coin.parser import (
+from ledger_parsers.coin.parser import (
     build_fund_resolver,
     parse_allotment_report,
     parse_redemption_report,
     resolve_unresolved_by_folio,
 )
-from investplan.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
-from investplan.models import Transaction
+from ledger_parsers.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
+from ledger_parsers.models import Transaction
 
 CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
 ALLOTMENT_QUERY = 'from:coinmailer.zerodha.net subject:"Allotment Report"'

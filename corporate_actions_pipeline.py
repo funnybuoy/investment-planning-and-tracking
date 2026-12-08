@@ -9,7 +9,15 @@ from ledger_parsers.corporate_actions.zerodha_alerts import classify_alert
 
 CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
 ZERODHA_ALERTS_QUERY = "from:alerts@mailer.zerodha.com"
-KFINTECH_QUERY = "from:kfintech.com"
+# Unfiltered "from:kfintech.com" alone matches 578 emails in this account
+# (TDS notices, portfolio disclosures, etc.) to find just 1 real cost-basis
+# notice — parse_cost_basis_email() itself only produces output when "Cost
+# of Acquisition" appears in the body, so adding that phrase here is not a
+# narrower heuristic, it's the exact same gate the parser already applies,
+# just moved into Gmail's own full-text index instead of 577 wasted fetches
+# (confirmed: both this query and a subject-only variant land on the exact
+# same single message_id as the unfiltered scan's one real hit).
+KFINTECH_QUERY = 'from:kfintech.com "Cost of Acquisition"'
 
 # Hardcoded to you for now — same stage-1 scoping as pipeline.py.
 USER_ID = 1

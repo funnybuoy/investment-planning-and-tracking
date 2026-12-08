@@ -4,6 +4,7 @@ from dataclasses import replace
 import psycopg2
 
 from investplan import db, gmail_client
+from investplan.timing import mark
 from ledger_parsers.bse_alerts import build_company_resolver, parse_bse_trade_alert
 from ledger_parsers.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
 
@@ -58,12 +59,14 @@ def run(user_id=None, service=None):
 
     cdsl_ids = gmail_client.search_all(service, CDSL_QUERY)
     print(f"Fetching {len(cdsl_ids)} CDSL emails to build the company-name resolver...")
+    mark(f"START fetch {len(cdsl_ids)} CDSL emails")
     cdsl_events = []
     for i, mid in enumerate(cdsl_ids, 1):
         headers, plain, html = gmail_client.get_message_body(service, mid)
         cdsl_events.extend(parse_demat_transactions_email(html or plain or ""))
         if i % 50 == 0:
             print(f"  ...{i}/{len(cdsl_ids)}")
+    mark("END   fetch CDSL emails")
     cdsl_events = dedupe_events(cdsl_events)
     print(f"  {len(cdsl_events)} CDSL events loaded (after deduplication)")
 
@@ -71,6 +74,7 @@ def run(user_id=None, service=None):
 
     alert_ids = gmail_client.search_all(service, BSE_QUERY)
     print(f"\nFound {len(alert_ids)} BSE trade alert emails")
+    mark(f"START fetch {len(alert_ids)} BSE trade alert emails")
 
     total_transactions = 0
     total_duplicates = 0.0
@@ -113,6 +117,8 @@ def run(user_id=None, service=None):
             _write_result(mid, "error", str(e), [])
             failures.append((mid, str(e)))
             print(f"[{i}/{len(alert_ids)}] {mid}: ERROR — {e}")
+
+    mark("END   fetch BSE trade alert emails")
 
     print("\n=== SUMMARY ===")
     print(f"Total BSE alert emails: {len(alert_ids)}")

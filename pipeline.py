@@ -4,6 +4,7 @@ import pdfplumber
 import psycopg2
 
 from investplan import db, gmail_client
+from investplan.timing import timed_phase
 from ledger_parsers.parsers.base import UnknownFormatError
 from ledger_parsers.parsers.charges import parse_document_charges
 from ledger_parsers.parsers.registry import parse_contract_note
@@ -84,33 +85,34 @@ def run(user_id=None, service=None):
     failures = []
     charges_missing = []
 
-    for i, message_id in enumerate(message_ids, 1):
-        try:
-            raw_path = gmail_client.download_pdf_attachment(service, message_id, RAW_DIR)
-            dec_path = gmail_client.decrypt_pdf(raw_path, pan, DEC_DIR)
+    with timed_phase(f"fetch + decrypt + parse {len(message_ids)} contract notes"):
+        for i, message_id in enumerate(message_ids, 1):
+            try:
+                raw_path = gmail_client.download_pdf_attachment(service, message_id, RAW_DIR)
+                dec_path = gmail_client.decrypt_pdf(raw_path, pan, DEC_DIR)
 
-            with pdfplumber.open(dec_path) as pdf:
-                transactions, format_name = parse_contract_note(pdf, message_id, raw_path)
-                charges = parse_document_charges(pdf)
+                with pdfplumber.open(dec_path) as pdf:
+                    transactions, format_name = parse_contract_note(pdf, message_id, raw_path)
+                    charges = parse_document_charges(pdf)
 
-            trade_date = transactions[0].date if transactions else None
-            _write_result(message_id, format_name, trade_date, "parsed", None, transactions, charges)
-            if charges is None:
-                charges_missing.append(message_id)
+                trade_date = transactions[0].date if transactions else None
+                _write_result(message_id, format_name, trade_date, "parsed", None, transactions, charges)
+                if charges is None:
+                    charges_missing.append(message_id)
 
-            total_transactions += len(transactions)
-            format_counts[format_name] = format_counts.get(format_name, 0) + 1
-            print(f"[{i}/{len(message_ids)}] {message_id}: {len(transactions)} txns ({format_name})"
-                  f"{' [no charges table found]' if charges is None else ''}")
+                total_transactions += len(transactions)
+                format_counts[format_name] = format_counts.get(format_name, 0) + 1
+                print(f"[{i}/{len(message_ids)}] {message_id}: {len(transactions)} txns ({format_name})"
+                      f"{' [no charges table found]' if charges is None else ''}")
 
-        except UnknownFormatError:
-            _write_result(message_id, None, None, "unknown_format", None, [], None)
-            failures.append((message_id, "unknown_format"))
-            print(f"[{i}/{len(message_ids)}] {message_id}: UNKNOWN FORMAT — saved to unknown_formats/")
-        except Exception as e:
-            _write_result(message_id, None, None, "error", str(e), [], None)
-            failures.append((message_id, str(e)))
-            print(f"[{i}/{len(message_ids)}] {message_id}: ERROR — {e}")
+            except UnknownFormatError:
+                _write_result(message_id, None, None, "unknown_format", None, [], None)
+                failures.append((message_id, "unknown_format"))
+                print(f"[{i}/{len(message_ids)}] {message_id}: UNKNOWN FORMAT — saved to unknown_formats/")
+            except Exception as e:
+                _write_result(message_id, None, None, "error", str(e), [], None)
+                failures.append((message_id, str(e)))
+                print(f"[{i}/{len(message_ids)}] {message_id}: ERROR — {e}")
 
     print(f"\n=== SUMMARY ===")
     print(f"Total emails: {len(message_ids)}")

@@ -1,6 +1,7 @@
 from email.utils import parsedate_to_datetime
 
 from investplan import db, gmail_client
+from investplan.timing import timed_phase
 from ledger_parsers.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
 from ledger_parsers.corporate_actions.kfintech_cost_basis import parse_cost_basis_email
 from ledger_parsers.corporate_actions.matcher import build_corporate_actions
@@ -69,9 +70,12 @@ def run(user_id=None, service=None):
         USER_ID = user_id
     service = service or gmail_client.get_service()
 
-    cdsl_events = _fetch_cdsl_events(service)
-    classifications = _fetch_classifications(service)
-    cost_basis_entries = _fetch_cost_basis_entries(service)
+    with timed_phase("fetch CDSL events"):
+        cdsl_events = _fetch_cdsl_events(service)
+    with timed_phase("fetch Zerodha alert classifications"):
+        classifications = _fetch_classifications(service)
+    with timed_phase("fetch KFintech cost-basis entries"):
+        cost_basis_entries = _fetch_cost_basis_entries(service)
 
     conn = db.connect()
     transactions = db.get_transactions_for_user(conn, USER_ID)

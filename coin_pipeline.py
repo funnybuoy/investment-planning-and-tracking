@@ -3,6 +3,7 @@ from datetime import datetime
 import psycopg2
 
 from investplan import db, gmail_client
+from investplan.timing import timed_phase
 from ledger_parsers.coin.parser import (
     build_fund_resolver,
     parse_allotment_report,
@@ -244,17 +245,20 @@ def run(user_id=None, service=None):
         USER_ID = user_id
     service = service or gmail_client.get_service()
 
-    cdsl_mf_events, all_cdsl_events = _fetch_cdsl_mf_events(service)
+    with timed_phase("fetch CDSL MF events"):
+        cdsl_mf_events, all_cdsl_events = _fetch_cdsl_mf_events(service)
     resolve_isin, isin_tokens, date_range_by_isin = build_fund_resolver(all_cdsl_events)
 
     # Redemptions fetched first — they don't depend on allotment-built folio
     # data, and the allotment pass's negative-balance fallback needs their
     # SELL quantities already in hand (see _coin_net_by_isin).
-    redemption_per_doc, unresolved_redemption_funds, redemption_failures = _fetch_coin_redemptions(service, resolve_isin)
+    with timed_phase("fetch Coin redemptions"):
+        redemption_per_doc, unresolved_redemption_funds, redemption_failures = _fetch_coin_redemptions(service, resolve_isin)
 
-    allotment_per_doc, unresolved_allotment_funds, allotment_failures = _fetch_coin_allotments(
-        service, resolve_isin, isin_tokens, date_range_by_isin, redemption_per_doc
-    )
+    with timed_phase("fetch Coin allotments"):
+        allotment_per_doc, unresolved_allotment_funds, allotment_failures = _fetch_coin_allotments(
+            service, resolve_isin, isin_tokens, date_range_by_isin, redemption_per_doc
+        )
 
     coin_per_doc = {**allotment_per_doc, **redemption_per_doc}
     final_by_doc = _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc)

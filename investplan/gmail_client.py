@@ -184,8 +184,19 @@ def get_message_bodies_parallel(service, message_ids: list[str], max_workers: in
 
 
 def download_pdf_attachment(service, message_id: str, dest_dir: str) -> str:
-    """Downloads the first PDF attachment on a message. Returns the local file path."""
-    full = service.users().messages().get(userId="me", id=message_id, format="full").execute()
+    """
+    Downloads the first PDF attachment on a message. Returns the local file path.
+
+    Both Gmail calls here go through _execute_with_retry like every other
+    call in this module — this function was the one exception, missed when
+    that wrapper was added, and it surfaced for real once the CDSL fetch
+    immediately before this (now 10-worker parallel) started compressing
+    enough calls into one minute to trip "Units per minute per user" right
+    before this sequential loop started (confirmed: a real production run
+    hit rateLimitExceeded on 30/118 contract notes, zero of them real
+    failures — all recovered on a retry).
+    """
+    full = _execute_with_retry(service.users().messages().get(userId="me", id=message_id, format="full"))
     pdf_part = next(
         (p for p in full["payload"].get("parts", []) if p.get("filename", "").endswith(".pdf")),
         None,
@@ -194,9 +205,9 @@ def download_pdf_attachment(service, message_id: str, dest_dir: str) -> str:
         raise ValueError(f"No PDF attachment found on message {message_id}")
 
     attachment_id = pdf_part["body"]["attachmentId"]
-    attachment = service.users().messages().attachments().get(
-        userId="me", messageId=message_id, id=attachment_id
-    ).execute()
+    attachment = _execute_with_retry(
+        service.users().messages().attachments().get(userId="me", messageId=message_id, id=attachment_id)
+    )
     data = base64.urlsafe_b64decode(attachment["data"])
 
     path = os.path.join(dest_dir, f"{message_id}.pdf")

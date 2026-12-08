@@ -126,6 +126,35 @@ def get_gmail_refresh_token(conn, user_id: int) -> str | None:
         return _fernet().decrypt(row[0].encode()).decode()
 
 
+def upsert_zerodha_pan(conn, user_id: int, pan: str):
+    """
+    Stores the PAN pipeline.py needs as the password to decrypt a user's
+    Zerodha contract-note PDF attachments. Collected once in the web
+    onboarding flow (right after Gmail OAuth) instead of the single shared
+    ZERODHA_PAN env var this previously relied on, which only ever worked
+    for one hardcoded user — mirrors upsert_gmail_credentials exactly
+    (same Fernet-at-rest encryption, same per-user table shape).
+    """
+    encrypted = _fernet().encrypt(pan.encode()).decode()
+    with conn.cursor() as cur:
+        cur.execute(
+            """INSERT INTO zerodha_pan_credentials (user_id, pan_encrypted)
+               VALUES (%s, %s)
+               ON CONFLICT (user_id) DO UPDATE SET pan_encrypted = EXCLUDED.pan_encrypted, provided_at = now()""",
+            (user_id, encrypted),
+        )
+        conn.commit()
+
+
+def get_zerodha_pan(conn, user_id: int) -> str | None:
+    with conn.cursor() as cur:
+        cur.execute("SELECT pan_encrypted FROM zerodha_pan_credentials WHERE user_id = %s", (user_id,))
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return _fernet().decrypt(row[0].encode()).decode()
+
+
 def enqueue_ingestion(conn, user_id: int) -> int:
     with conn.cursor() as cur:
         cur.execute(

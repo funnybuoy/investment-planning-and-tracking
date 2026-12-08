@@ -26,11 +26,20 @@ USER_ID = 1
 
 
 def _load_env():
+    # A .env file is a local-dev convenience, not a hard requirement — in
+    # Docker (the track-wealthcompass worker), env vars come from the
+    # container's own environment, and there's no .env file on disk at all.
+    # Same fix as investplan/db.py's _load_env; this one is a separate copy
+    # since pipeline.py predates that module. If ZERODHA_PAN genuinely isn't
+    # set either way, os.environ["ZERODHA_PAN"] below raises a clear KeyError
+    # instead of this masking it with a confusing FileNotFoundError.
+    if not os.path.exists(".env"):
+        return
     with open(".env") as f:
         for line in f:
             if "=" in line:
                 k, v = line.strip().split("=", 1)
-                os.environ[k] = v
+                os.environ.setdefault(k, v)
 
 
 def _write_result(message_id, format_name, trade_date, status, error_message, transactions, charges):
@@ -65,15 +74,25 @@ def run(user_id=None, service=None):
     global USER_ID
     if user_id is not None:
         USER_ID = user_id
-    _load_env()
-    pan = os.environ["ZERODHA_PAN"]
     os.makedirs(RAW_DIR, exist_ok=True)
     os.makedirs(DEC_DIR, exist_ok=True)
     os.makedirs("unknown_formats", exist_ok=True)
 
     conn = db.connect()
+    pan = db.get_zerodha_pan(conn, USER_ID)
     client_code = db.get_kite_client_code(conn, USER_ID)
     conn.close()
+    if pan is None:
+        # Local-dev fallback only — the real multi-user path is the DB row
+        # above, collected once in the web onboarding flow right after
+        # Gmail OAuth. Kept so existing local .env-based runs don't break.
+        _load_env()
+        pan = os.environ.get("ZERODHA_PAN")
+    if pan is None:
+        raise ValueError(
+            f"No PAN on file for user_id={USER_ID} — contract notes can't be decrypted until "
+            "the user provides it (web onboarding flow) or ZERODHA_PAN is set in .env (local dev)"
+        )
     query = _build_query(client_code)
 
     service = service or gmail_client.get_service()

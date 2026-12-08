@@ -36,7 +36,7 @@ def _write_result(message_id, status, error_message, transactions):
                 raise
 
 
-def run(user_id=None, service=None):
+def run(user_id=None, service=None, cdsl_events=None):
     global USER_ID
     if user_id is not None:
         USER_ID = user_id
@@ -57,19 +57,22 @@ def run(user_id=None, service=None):
     conn.close()
     print(f"Loaded {sum(existing_pool.values())} existing contract-note share-units for dedup")
 
-    cdsl_ids = gmail_client.search_all(service, CDSL_QUERY)
-    print(f"Fetching {len(cdsl_ids)} CDSL emails to build the company-name resolver...")
-    mark(f"START fetch {len(cdsl_ids)} CDSL emails")
-    bodies, errors = gmail_client.get_message_bodies_parallel(service, cdsl_ids, max_workers=10)
-    if errors:
-        raise next(iter(errors.values()))
-    cdsl_events = []
-    for mid in cdsl_ids:
-        _headers, plain, html = bodies[mid]
-        cdsl_events.extend(parse_demat_transactions_email(html or plain or ""))
-    mark("END   fetch CDSL emails")
-    cdsl_events = dedupe_events(cdsl_events)
-    print(f"  {len(cdsl_events)} CDSL events loaded (after deduplication)")
+    if cdsl_events is None:
+        cdsl_ids = gmail_client.search_all(service, CDSL_QUERY)
+        print(f"Fetching {len(cdsl_ids)} CDSL emails to build the company-name resolver...")
+        mark(f"START fetch {len(cdsl_ids)} CDSL emails")
+        bodies, errors = gmail_client.get_message_bodies_parallel(service, cdsl_ids, max_workers=10)
+        if errors:
+            raise next(iter(errors.values()))
+        cdsl_events = []
+        for mid in cdsl_ids:
+            _headers, plain, html = bodies[mid]
+            cdsl_events.extend(parse_demat_transactions_email(html or plain or ""))
+        mark("END   fetch CDSL emails")
+        cdsl_events = dedupe_events(cdsl_events)
+        print(f"  {len(cdsl_events)} CDSL events loaded (after deduplication)")
+    else:
+        print(f"Using {len(cdsl_events)} pre-fetched CDSL events (shared across pipelines)")
 
     resolve_isin = build_company_resolver(cdsl_events)
 

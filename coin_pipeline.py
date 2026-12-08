@@ -250,14 +250,20 @@ def _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc):
     return final_by_doc
 
 
-def run(user_id=None, service=None):
+def run(user_id=None, service=None, cdsl_events=None):
     global USER_ID
     if user_id is not None:
         USER_ID = user_id
     service = service or gmail_client.get_service()
 
     with timed_phase("fetch CDSL MF events"):
-        cdsl_mf_events, all_cdsl_events = _fetch_cdsl_mf_events(service)
+        if cdsl_events is None:
+            cdsl_mf_events, all_cdsl_events = _fetch_cdsl_mf_events(service)
+        else:
+            all_cdsl_events = cdsl_events
+            cdsl_mf_events = [e for e in all_cdsl_events if e["isin"].startswith("INF")]
+            print(f"Using {len(all_cdsl_events)} pre-fetched CDSL events (shared across pipelines); "
+                  f"{len(cdsl_mf_events)} are mutual-fund (INF-prefixed)")
     resolve_isin, isin_tokens, date_range_by_isin = build_fund_resolver(all_cdsl_events)
 
     # Redemptions fetched first — they don't depend on allotment-built folio

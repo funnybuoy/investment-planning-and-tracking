@@ -71,14 +71,17 @@ def _fetch_cost_basis_entries(service):
     return entries
 
 
-def run(user_id=None, service=None):
+def run(user_id=None, service=None, cdsl_events=None):
     global USER_ID
     if user_id is not None:
         USER_ID = user_id
     service = service or gmail_client.get_service()
 
     with timed_phase("fetch CDSL events"):
-        cdsl_events = _fetch_cdsl_events(service)
+        if cdsl_events is None:
+            cdsl_events = _fetch_cdsl_events(service)
+        else:
+            print(f"Using {len(cdsl_events)} pre-fetched CDSL events (shared across pipelines)")
     with timed_phase("fetch Zerodha alert classifications"):
         classifications = _fetch_classifications(service)
     with timed_phase("fetch KFintech cost-basis entries"):

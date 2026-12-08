@@ -9,7 +9,16 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _load_env():
-    with open(os.path.join(PROJECT_ROOT, ".env")) as f:
+    # A .env file is a local-dev convenience, not a hard requirement — in
+    # Docker (e.g. the track-wealthcompass webapp/worker), env vars already
+    # come from the container's own environment (docker-compose's env_file),
+    # and there's no .env file on disk at all. setdefault() already makes
+    # existing env vars win over the file when both are present; a missing
+    # file should be the same as an empty one, not a crash.
+    env_path = os.path.join(PROJECT_ROOT, ".env")
+    if not os.path.exists(env_path):
+        return
+    with open(env_path) as f:
         for line in f:
             if "=" in line:
                 k, v = line.strip().split("=", 1)

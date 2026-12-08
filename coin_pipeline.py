@@ -174,7 +174,38 @@ def _fetch_coin_redemptions(service, resolve_isin):
     return per_doc, unresolved_funds, failures
 
 
-def _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc):
+def _load_existing_pool(conn, user_id):
+    """
+    Every transaction already on file from a pipeline OTHER than this one
+    (contract notes, smallcase orders, BSE alerts) or from Coin's own prior
+    runs — explicitly excluding this function's own 'cdsl_only' output,
+    which is exactly the artifact _merge_cdsl_and_coin needs to avoid
+    recreating. Needed because some exchange-traded ETFs (GOLDBEES,
+    JUNIORBEES, LIQUIDCASE — confirmed real in this account) carry an
+    INF-prefixed ISIN under India's "ETFs are structured as mutual-fund
+    schemes" convention, the same prefix _fetch_cdsl_mf_events uses to
+    decide a CDSL event is a genuine Coin-purchased fund. Their real trades
+    go through a normal contract note, never Coin, so without this pool
+    their CDSL demat event finds no Coin match and gets written AGAIN as a
+    separate cdsl_only row — double-counting a trade already correctly
+    recorded elsewhere (confirmed real: all three net to exactly 0 once
+    their duplicate cdsl_only rows are excluded).
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT isin, date, side, quantity FROM transactions "
+            "WHERE user_id = %s AND source_format NOT IN ('coin_allotment', 'coin_redemption', 'cdsl_only')",
+            (user_id,),
+        )
+        pool = {}
+        for isin, date, side, quantity in cur.fetchall():
+            pool.setdefault((isin, side), []).append([date, float(quantity)])
+    for lots in pool.values():
+        lots.sort(key=lambda lot: lot[0])
+    return pool
+
+
+def _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc, existing_pool):
     """
     CDSL is the primary quantity ledger (fires for every unit movement
     regardless of channel); Coin's Allotment/Redemption emails supply price
@@ -184,9 +215,10 @@ def _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc):
     it and the CDSL quantity is consumed; if not, the Coin row represents
     units CDSL has no record of at all (confirmed real: an account's very
     earliest purchases can predate reliable CDSL coverage) and is kept as its
-    own ledger entry. CDSL quantity left unconsumed at the end becomes its
-    own price-unknown entry (source_format='cdsl_only') rather than being
-    dropped or guessed at.
+    own ledger entry. CDSL quantity left unconsumed at the end is first
+    offered to `existing_pool` (see _load_existing_pool) — a trade some
+    other pipeline already recorded — before becoming its own price-unknown
+    entry (source_format='cdsl_only') rather than being dropped or guessed at.
     """
     # pool: (isin, side) -> list of [date, quantity_remaining, message_id], oldest first.
     # Normalize CDSL's CREDIT/DEBIT to Coin's BUY/SELL so the two line up.
@@ -231,9 +263,29 @@ def _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc):
     # otherwise that now-stale cdsl_only row from the earlier run is never
     # touched again and silently double-counts forever.
     cdsl_only_count = 0
+    deduped_against_other_pipeline = 0.0
     for (isin, side), lots in pool.items():
-        for lot_date, remaining, cdsl_mid in lots:
+        other_lots = existing_pool.get((isin, side), [])
+        for lot in lots:
+            lot_date, remaining, cdsl_mid = lot
             txns, chgs = final_by_doc.setdefault(cdsl_mid, ([], []))
+            if remaining <= 0.001:
+                continue
+            # Same settlement-lag tolerance as the Coin match above — offer
+            # this leftover quantity to whatever another pipeline already
+            # recorded for this isin/side before assuming CDSL alone knows
+            # about it.
+            for other_lot in other_lots:
+                other_date, other_remaining = other_lot
+                if other_remaining <= 0:
+                    continue
+                if abs((other_date - lot_date).days) <= MATCH_WINDOW_DAYS:
+                    consumed = min(other_remaining, remaining)
+                    other_lot[1] -= consumed
+                    remaining -= consumed
+                    deduped_against_other_pipeline += consumed
+                    if remaining <= 0.001:
+                        break
             if remaining <= 0.001:
                 continue
             cdsl_only_count += 1
@@ -246,7 +298,9 @@ def _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc):
             chgs.append(None)
 
     print(f"\nMerge summary: {unmatched_coin_gap_count} Coin rows had no CDSL match (CDSL gap, kept as-is), "
-          f"{cdsl_only_count} CDSL rows had no Coin match (price unknown, flagged 'cdsl_only')")
+          f"{deduped_against_other_pipeline:g} leftover CDSL share-units matched an existing contract-note/"
+          f"smallcase/BSE trade (deduped, not double-counted), "
+          f"{cdsl_only_count} CDSL rows had no Coin or other-pipeline match (price unknown, flagged 'cdsl_only')")
     return final_by_doc
 
 
@@ -278,7 +332,10 @@ def run(user_id=None, service=None, cdsl_events=None):
         )
 
     coin_per_doc = {**allotment_per_doc, **redemption_per_doc}
-    final_by_doc = _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc)
+    conn = db.connect()
+    existing_pool = _load_existing_pool(conn, USER_ID)
+    conn.close()
+    final_by_doc = _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc, existing_pool)
 
     total_transactions = 0
     for mid, (transactions, charges_list) in final_by_doc.items():

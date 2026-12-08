@@ -45,6 +45,24 @@ def is_explained_by_trade(isin, event_date, trade_dates_by_isin, window_days=5) 
     )
 
 
+def describe_action(action_type: str, side: str, company: str, ratio: str | None) -> str:
+    """
+    Builds the stored description from the CDSL event's OWN side — never
+    from the matched alert's subject text reused as-is. The alert's subject
+    always says "credited" (that's literally the substring _CONFIRMED_PATTERNS
+    requires to classify it at all), but one alert can match several CDSL
+    legs for the same action (e.g. a split's old-ISIN DEBIT alongside its
+    new-ISIN CREDIT), and a debit leg described as "credited" contradicts
+    quantity_delta's own sign — confirmed real on Bajaj Finance's 2025
+    sub-division (old ISIN debited 16 units, new ISIN credited 32).
+    """
+    verb = "credited" if side == "CREDIT" else "debited"
+    text = f"{company} - {action_type.capitalize()} shares {verb}"
+    if ratio:
+        text += f" (ratio {ratio})"
+    return text
+
+
 def match_classification(cdsl_event: dict, classifications: list[dict], window_days: int = 120):
     # Wide window deliberately: a demerger's share-allotment CDSL credit can
     # land months before the resulting company's exchange-listing confirmation
@@ -92,9 +110,9 @@ def build_corporate_actions(cdsl_events, classifications, transactions, cost_bas
             continue
 
         signed_qty = event["quantity"] if event["side"] == "CREDIT" else -event["quantity"]
-        description = classification["description"]
-        if classification.get("ratio"):
-            description += f" (ratio {classification['ratio']})"
+        description = describe_action(
+            classification["action_type"], event["side"], classification["company_name"], classification.get("ratio"),
+        )
 
         matched.append({
             "isin": event["isin"],

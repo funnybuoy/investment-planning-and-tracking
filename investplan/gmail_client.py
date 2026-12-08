@@ -20,34 +20,20 @@ def get_service(token_path="token.json"):
     return build("gmail", "v1", credentials=creds)
 
 
-def search_all(service, query: str) -> list[str]:
-    """Full pagination — returns every matching message id, not just the first page."""
-    ids = []
-    page_token = None
-    while True:
-        response = service.users().messages().list(
-            userId="me", q=query, maxResults=500, pageToken=page_token
-        ).execute()
-        ids.extend(m["id"] for m in response.get("messages", []))
-        page_token = response.get("nextPageToken")
-        if not page_token:
-            break
-    return ids
-
-
-def get_message_body(service, message_id: str, retries=5):
+def _execute_with_retry(request, retries=5):
     """
-    Returns (headers, plain_text_or_None, html_or_None) for a message. Retries
-    with backoff on both Gmail's per-minute quota errors and transient network
-    errors (confirmed empirically: a ~300-message corporate-actions scan hit a
-    403 rateLimitExceeded, and separately a ~300-message Coin scan hit a bare
-    TimeoutError reading the TLS socket, both partway through a long run —
-    neither is a reason to abandon the whole run).
+    Runs a googleapiclient request's .execute(), retrying with backoff on
+    both Gmail's per-minute quota errors and transient network errors —
+    applies to every Gmail API call in this module (confirmed necessary on
+    both the list-based search and the per-message get: a ~300-message
+    corporate-actions scan hit a 403 rateLimitExceeded, a ~300-message Coin
+    scan hit a bare TimeoutError reading the TLS socket, and a holdings-
+    accuracy investigation hit rateLimitExceeded on search_all specifically
+    — none of these should abandon the whole run).
     """
     for attempt in range(retries):
         try:
-            full = service.users().messages().get(userId="me", id=message_id, format="full").execute()
-            break
+            return request.execute()
         except HttpError as e:
             if "rateLimitExceeded" not in str(e) and "Quota exceeded" not in str(e):
                 raise
@@ -58,6 +44,26 @@ def get_message_body(service, message_id: str, retries=5):
             if attempt == retries - 1:
                 raise
             time.sleep(5 * (attempt + 1))
+
+
+def search_all(service, query: str) -> list[str]:
+    """Full pagination — returns every matching message id, not just the first page."""
+    ids = []
+    page_token = None
+    while True:
+        response = _execute_with_retry(
+            service.users().messages().list(userId="me", q=query, maxResults=500, pageToken=page_token)
+        )
+        ids.extend(m["id"] for m in response.get("messages", []))
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            break
+    return ids
+
+
+def get_message_body(service, message_id: str):
+    """Returns (headers, plain_text_or_None, html_or_None) for a message."""
+    full = _execute_with_retry(service.users().messages().get(userId="me", id=message_id, format="full"))
 
     def walk(payload):
         texts = []

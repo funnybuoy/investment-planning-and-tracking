@@ -1,7 +1,7 @@
 from email.utils import parsedate_to_datetime
 
 from investplan import db, gmail_client
-from investplan.corporate_actions.cdsl import parse_demat_transactions_email
+from investplan.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
 from investplan.corporate_actions.kfintech_cost_basis import parse_cost_basis_email
 from investplan.corporate_actions.matcher import build_corporate_actions
 from investplan.corporate_actions.zerodha_alerts import classify_alert
@@ -29,8 +29,10 @@ def _fetch_cdsl_events(service):
             events.append(event)
         if i % 50 == 0:
             print(f"  ...{i}/{len(message_ids)} CDSL emails parsed")
-    print(f"  {len(events)} individual debit/credit rows extracted")
-    return events
+    deduped = dedupe_events(events)
+    print(f"  {len(events)} individual debit/credit rows extracted "
+          f"({len(events) - len(deduped)} exact duplicates removed)")
+    return deduped
 
 
 def _fetch_classifications(service):

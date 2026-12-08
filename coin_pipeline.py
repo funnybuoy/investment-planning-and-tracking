@@ -1,8 +1,16 @@
+from datetime import datetime
+
 import psycopg2
 
 from investplan import db, gmail_client
-from investplan.coin.parser import build_fund_resolver, parse_allotment_report, parse_redemption_report
-from investplan.corporate_actions.cdsl import parse_demat_transactions_email
+from investplan.coin.parser import (
+    build_fund_resolver,
+    parse_allotment_report,
+    parse_redemption_report,
+    resolve_unresolved_by_folio,
+)
+from investplan.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
+from investplan.models import Transaction
 
 CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
 ALLOTMENT_QUERY = 'from:coinmailer.zerodha.net subject:"Allotment Report"'
@@ -11,13 +19,13 @@ REDEMPTION_QUERY = 'from:coinmailer.zerodha.net subject:"Redemption report"'
 # Hardcoded to you for now — same stage-1 scoping as pipeline.py.
 USER_ID = 1
 
+# CDSL's settlement date lags a Coin order's own trade date by a few days —
+# same class of tolerance already proven necessary for equities (and for a
+# weekend-spanning settlement specifically).
+MATCH_WINDOW_DAYS = 5
+
 
 def _write_result(message_id, document_type, status, error_message, transactions, charges_list):
-    """
-    One source document can carry several transactions (an Allotment/
-    Redemption email can have more than one fund row) — all of a document's
-    rows are written together, keyed by the same source_document_id.
-    """
     for attempt in range(2):
         try:
             conn = db.connect()
@@ -30,7 +38,8 @@ def _write_result(message_id, document_type, status, error_message, transactions
                 db.delete_transactions_for_document(conn, USER_ID, message_id)
                 db.insert_transactions(conn, USER_ID, transactions)
                 for row_index, (t, charges) in enumerate(zip(transactions, charges_list)):
-                    db.insert_coin_charges(conn, USER_ID, message_id, row_index, t.isin, charges)
+                    if charges is not None:
+                        db.insert_coin_charges(conn, USER_ID, message_id, row_index, t.isin, charges)
             conn.commit()
             conn.close()
             return
@@ -39,70 +48,235 @@ def _write_result(message_id, document_type, status, error_message, transactions
                 raise
 
 
-def run():
-    service = gmail_client.get_service()
-
+def _fetch_cdsl_mf_events(service):
     cdsl_ids = gmail_client.search_all(service, CDSL_QUERY)
-    print(f"Fetching {len(cdsl_ids)} CDSL emails to build the fund resolver...")
-    cdsl_events = []
+    print(f"Fetching {len(cdsl_ids)} CDSL emails...")
+    events = []
     for i, mid in enumerate(cdsl_ids, 1):
         headers, plain, html = gmail_client.get_message_body(service, mid)
-        cdsl_events.extend(parse_demat_transactions_email(html or plain or ""))
+        for e in parse_demat_transactions_email(html or plain or ""):
+            e["message_id"] = mid
+            events.append(e)
         if i % 50 == 0:
             print(f"  ...{i}/{len(cdsl_ids)}")
-    print(f"  {len(cdsl_events)} CDSL events loaded")
+    deduped = dedupe_events(events)
+    print(f"  {len(events)} CDSL events ({len(events) - len(deduped)} exact duplicates removed)")
+    mf_events = [e for e in deduped if e["isin"].startswith("INF")]
+    print(f"  {len(mf_events)} are mutual-fund (INF-prefixed) events")
+    return mf_events, deduped  # deduped (all, unfiltered) needed to build the fund-name resolver
 
-    resolve_isin = build_fund_resolver(cdsl_events)
 
-    total_transactions = 0
+def _coin_net_by_isin(*per_docs):
+    """
+    BUY-minus-SELL net per isin, from Coin's own already-resolved
+    allotment/redemption transactions only — deliberately not CDSL. CDSL
+    turned out to have no DEBIT record at all for at least one real
+    redemption in this account (mutual fund units aren't always tracked in
+    demat form), so a CDSL-only net can't be trusted as a general
+    completeness signal the way it is for equities. Coin's own records are
+    self-contained: a redemption that sells more than Coin's own allotments
+    ever bought for that isin is an internal contradiction regardless of
+    what CDSL does or doesn't show — see resolve_unresolved_by_folio's
+    negative-balance fallback.
+    """
+    net = {}
+    for per_doc in per_docs:
+        for _mid, (transactions, _charges) in per_doc.items():
+            for t in transactions:
+                delta = t.quantity if t.side == "BUY" else -t.quantity
+                net[t.isin] = net.get(t.isin, 0.0) + delta
+    return net
+
+
+def _fetch_coin_allotments(service, resolve_isin, isin_tokens, date_range_by_isin, redemption_per_doc):
+    """Two-pass: resolve by fund name first, then retry failures via folio_no."""
+    ids = gmail_client.search_all(service, ALLOTMENT_QUERY)
+    print(f"\nFound {len(ids)} Allotment Report emails")
+
+    per_doc = {}  # message_id -> (transactions, charges_list)
+    folio_to_isins = {}  # folio_no -> set of isins seen under it (can be >1 — see parser docstring)
+    pending_unresolved = []  # (message_id, unresolved_row)
     failures = []
-    unresolved_funds = {}  # fund name -> set of message_ids
 
-    allotment_ids = gmail_client.search_all(service, ALLOTMENT_QUERY)
-    print(f"\nFound {len(allotment_ids)} Allotment Report emails")
-    for i, mid in enumerate(allotment_ids, 1):
+    for i, mid in enumerate(ids, 1):
         try:
             headers, plain, html = gmail_client.get_message_body(service, mid)
-            transactions, charges_list, unresolved = parse_allotment_report(html or plain or "", mid, resolve_isin)
-            _write_result(mid, "coin_allotment", "parsed", None, transactions, charges_list)
-            total_transactions += len(transactions)
-            for fund in unresolved:
-                unresolved_funds.setdefault(fund, set()).add(mid)
-            print(f"[allotment {i}/{len(allotment_ids)}] {mid}: {len(transactions)} txns, {len(unresolved)} unresolved")
+            transactions, charges_list, unresolved, resolved_folios = parse_allotment_report(
+                html or plain or "", mid, resolve_isin
+            )
+            per_doc[mid] = (transactions, charges_list)
+            for folio_no, isin in resolved_folios:
+                folio_to_isins.setdefault(folio_no, set()).add(isin)
+            for row in unresolved:
+                pending_unresolved.append((mid, row))
+            print(f"[allotment {i}/{len(ids)}] {mid}: {len(transactions)} resolved, {len(unresolved)} pending")
         except Exception as e:
-            _write_result(mid, "coin_allotment", "error", str(e), [], [])
             failures.append((mid, str(e)))
-            print(f"[allotment {i}/{len(allotment_ids)}] {mid}: ERROR — {e}")
+            print(f"[allotment {i}/{len(ids)}] {mid}: ERROR — {e}")
 
-    redemption_ids = gmail_client.search_all(service, REDEMPTION_QUERY)
-    print(f"\nFound {len(redemption_ids)} Redemption report emails")
-    for i, mid in enumerate(redemption_ids, 1):
+    # Built from everything resolved so far (this pass's own allotments plus
+    # the already-fetched redemptions) — used only as a last-resort tiebreak
+    # below, after token+date disambiguation has already failed.
+    coin_net_by_isin = _coin_net_by_isin(per_doc, redemption_per_doc)
+
+    still_unresolved = []
+    for mid, row in pending_unresolved:
+        t, charges = resolve_unresolved_by_folio(
+            row, mid, folio_to_isins, isin_tokens, date_range_by_isin, coin_net_by_isin,
+        )
+        if t is None:
+            still_unresolved.append(row["fund_name"])
+            continue
+        txns, charges_list = per_doc.setdefault(mid, ([], []))
+        txns.append(t)
+        charges_list.append(charges)
+    if pending_unresolved:
+        print(f"\nFolio-based second pass: resolved {len(pending_unresolved) - len(still_unresolved)}"
+              f" of {len(pending_unresolved)} previously-unresolved allotment rows")
+
+    return per_doc, still_unresolved, failures
+
+
+def _fetch_coin_redemptions(service, resolve_isin):
+    ids = gmail_client.search_all(service, REDEMPTION_QUERY)
+    print(f"\nFound {len(ids)} Redemption report emails")
+
+    per_doc = {}
+    unresolved_funds = []
+    failures = []
+
+    for i, mid in enumerate(ids, 1):
         try:
             headers, plain, html = gmail_client.get_message_body(service, mid)
             subject = headers.get("Subject", "")
             transactions, charges_list, unresolved = parse_redemption_report(
                 subject, html or plain or "", mid, resolve_isin
             )
-            _write_result(mid, "coin_redemption", "parsed", None, transactions, charges_list)
-            total_transactions += len(transactions)
-            for fund in unresolved:
-                unresolved_funds.setdefault(fund, set()).add(mid)
-            print(f"[redemption {i}/{len(redemption_ids)}] {mid}: {len(transactions)} txns, {len(unresolved)} unresolved")
+            per_doc[mid] = (transactions, charges_list)
+            unresolved_funds.extend(unresolved)
+            print(f"[redemption {i}/{len(ids)}] {mid}: {len(transactions)} resolved, {len(unresolved)} unresolved")
         except Exception as e:
-            _write_result(mid, "coin_redemption", "error", str(e), [], [])
             failures.append((mid, str(e)))
-            print(f"[redemption {i}/{len(redemption_ids)}] {mid}: ERROR — {e}")
+            print(f"[redemption {i}/{len(ids)}] {mid}: ERROR — {e}")
+
+    return per_doc, unresolved_funds, failures
+
+
+def _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc):
+    """
+    CDSL is the primary quantity ledger (fires for every unit movement
+    regardless of channel); Coin's Allotment/Redemption emails supply price
+    and charges. For each Coin transaction, look for a CDSL event at the same
+    (isin, side) within MATCH_WINDOW_DAYS whose quantity still has enough
+    remaining in its pool — if found, that Coin row's price/charges attach to
+    it and the CDSL quantity is consumed; if not, the Coin row represents
+    units CDSL has no record of at all (confirmed real: an account's very
+    earliest purchases can predate reliable CDSL coverage) and is kept as its
+    own ledger entry. CDSL quantity left unconsumed at the end becomes its
+    own price-unknown entry (source_format='cdsl_only') rather than being
+    dropped or guessed at.
+    """
+    # pool: (isin, side) -> list of [date, quantity_remaining, message_id], oldest first.
+    # Normalize CDSL's CREDIT/DEBIT to Coin's BUY/SELL so the two line up.
+    side_map = {"CREDIT": "BUY", "DEBIT": "SELL"}
+    pool = {}
+    for e in cdsl_mf_events:
+        key = (e["isin"], side_map[e["side"]])
+        pool.setdefault(key, []).append([e["event_datetime"].date(), e["quantity"], e["message_id"]])
+    for lots in pool.values():
+        lots.sort(key=lambda lot: lot[0])
+
+    final_by_doc = {}  # message_id -> (transactions, charges_list), coin-sourced rows
+    unmatched_coin_gap_count = 0
+
+    for mid, (transactions, charges_list) in coin_per_doc.items():
+        kept_t, kept_c = [], []
+        for t, charges in zip(transactions, charges_list):
+            lots = pool.get((t.isin, t.side), [])
+            t_date = datetime.strptime(t.date, "%Y-%m-%d").date()
+            matched = False
+            for lot in lots:
+                lot_date, remaining, _cdsl_mid = lot
+                if remaining <= 0:
+                    continue
+                if abs((lot_date - t_date).days) <= MATCH_WINDOW_DAYS and abs(remaining - t.quantity) < 0.01:
+                    lot[1] = 0.0  # fully consumed by this Coin row
+                    matched = True
+                    break
+            kept_t.append(t)
+            kept_c.append(charges)
+            if not matched:
+                unmatched_coin_gap_count += 1
+        final_by_doc[mid] = (kept_t, kept_c)
+
+    # Whatever's left in the CDSL pool had no matching Coin email at all —
+    # price/charges are genuinely unknown, flagged via source_format. Every
+    # lot's cdsl_mid gets a final_by_doc entry regardless of whether it's
+    # still unconsumed — confirmed necessary: a lot that was unmatched (and
+    # written as its own cdsl_only row) on an earlier run but now matches a
+    # Coin row (e.g. after a resolver fix) must still be *visited* this run
+    # so the write loop's delete-then-insert fires for its message_id;
+    # otherwise that now-stale cdsl_only row from the earlier run is never
+    # touched again and silently double-counts forever.
+    cdsl_only_count = 0
+    for (isin, side), lots in pool.items():
+        for lot_date, remaining, cdsl_mid in lots:
+            txns, chgs = final_by_doc.setdefault(cdsl_mid, ([], []))
+            if remaining <= 0.001:
+                continue
+            cdsl_only_count += 1
+            t = Transaction(
+                date=lot_date.isoformat(), isin=isin, symbol="", side=side,
+                quantity=remaining, price=0.0, net_amount=0.0,
+                source_format="cdsl_only", contract_note_id=cdsl_mid,
+            )
+            txns.append(t)
+            chgs.append(None)
+
+    print(f"\nMerge summary: {unmatched_coin_gap_count} Coin rows had no CDSL match (CDSL gap, kept as-is), "
+          f"{cdsl_only_count} CDSL rows had no Coin match (price unknown, flagged 'cdsl_only')")
+    return final_by_doc
+
+
+def run():
+    service = gmail_client.get_service()
+
+    cdsl_mf_events, all_cdsl_events = _fetch_cdsl_mf_events(service)
+    resolve_isin, isin_tokens, date_range_by_isin = build_fund_resolver(all_cdsl_events)
+
+    # Redemptions fetched first — they don't depend on allotment-built folio
+    # data, and the allotment pass's negative-balance fallback needs their
+    # SELL quantities already in hand (see _coin_net_by_isin).
+    redemption_per_doc, unresolved_redemption_funds, redemption_failures = _fetch_coin_redemptions(service, resolve_isin)
+
+    allotment_per_doc, unresolved_allotment_funds, allotment_failures = _fetch_coin_allotments(
+        service, resolve_isin, isin_tokens, date_range_by_isin, redemption_per_doc
+    )
+
+    coin_per_doc = {**allotment_per_doc, **redemption_per_doc}
+    final_by_doc = _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc)
+
+    total_transactions = 0
+    for mid, (transactions, charges_list) in final_by_doc.items():
+        document_type = "coin_allotment" if mid in allotment_per_doc else (
+            "coin_redemption" if mid in redemption_per_doc else "cdsl_only"
+        )
+        _write_result(mid, document_type, "parsed", None, transactions, charges_list)
+        total_transactions += len(transactions)
+
+    for mid, reason in allotment_failures + redemption_failures:
+        _write_result(mid, "coin_allotment", "error", reason, [], [])
 
     print("\n=== SUMMARY ===")
-    print(f"Allotment emails: {len(allotment_ids)}, Redemption emails: {len(redemption_ids)}")
-    print(f"Total transactions extracted: {total_transactions}")
-    print(f"Failures: {len(failures)}")
-    for mid, reason in failures:
+    print(f"Total transactions written: {total_transactions}")
+    print(f"Failures: {len(allotment_failures) + len(redemption_failures)}")
+    for mid, reason in allotment_failures + redemption_failures:
         print(f"  - {mid}: {reason}")
 
-    print(f"\nUnresolved funds (no ISIN found — not written, needs manual lookup): {len(unresolved_funds)}")
-    for fund, mids in sorted(unresolved_funds.items()):
-        print(f"  - {fund} (appears in {len(mids)} email(s))")
+    all_unresolved = unresolved_allotment_funds + unresolved_redemption_funds
+    print(f"\nStill unresolved (no ISIN, needs manual lookup): {len(all_unresolved)}")
+    for fund in sorted(set(all_unresolved)):
+        print(f"  - {fund}")
 
     print(f"\nWritten to investplan Postgres DB (user_id={USER_ID})")
 

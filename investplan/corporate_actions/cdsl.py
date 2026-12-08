@@ -34,3 +34,25 @@ def parse_demat_transactions_email(html_body: str) -> list[dict]:
             "event_datetime": datetime.strptime(f"{date_str} {time_str}", "%d/%m/%Y %H:%M:%S"),
         })
     return events
+
+
+def dedupe_events(events: list[dict]) -> list[dict]:
+    """
+    Removes exact duplicate CDSL events (same isin, timestamp, side, and
+    quantity) — confirmed CDSL really does resend the identical notification
+    more than once (found twice independently: a 2020-10-12 ICICI Prudential
+    Liquid Fund credit and a 2022-01-20 Mirae ELSS Tax Saver credit, both
+    appearing verbatim-duplicated across the fetched emails). Only an EXACT
+    match on all four fields is treated as a duplicate — two genuinely
+    separate real transactions happening to share isin+side+quantity on
+    different timestamps are kept as-is.
+    """
+    seen = set()
+    deduped = []
+    for e in events:
+        key = (e["isin"], e["event_datetime"], e["side"], e["quantity"])
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(e)
+    return deduped

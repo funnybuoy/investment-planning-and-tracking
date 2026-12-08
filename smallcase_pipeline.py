@@ -4,7 +4,7 @@ from dataclasses import replace
 import psycopg2
 
 from investplan import db, gmail_client
-from investplan.corporate_actions.cdsl import parse_demat_transactions_email
+from investplan.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
 from investplan.smallcase.parser import build_ticker_resolver, parse_order_email, smallcase_name
 
 CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
@@ -76,7 +76,8 @@ def run():
         cdsl_events.extend(parse_demat_transactions_email(html or plain or ""))
         if i % 50 == 0:
             print(f"  ...{i}/{len(cdsl_ids)}")
-    print(f"  {len(cdsl_events)} CDSL events loaded")
+    cdsl_events = dedupe_events(cdsl_events)
+    print(f"  {len(cdsl_events)} CDSL events loaded (after deduplication)")
 
     resolve_isin = build_ticker_resolver(symbol_date_isin_rows, cdsl_events)
 

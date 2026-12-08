@@ -5,7 +5,7 @@ import psycopg2
 
 from investplan import db, gmail_client
 from investplan.bse_alerts import build_company_resolver, parse_bse_trade_alert
-from investplan.corporate_actions.cdsl import parse_demat_transactions_email
+from investplan.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
 
 CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
 BSE_QUERY = 'from:mgrpt@bseindia.in subject:"Details of your BSE trade"'
@@ -61,7 +61,8 @@ def run():
         cdsl_events.extend(parse_demat_transactions_email(html or plain or ""))
         if i % 50 == 0:
             print(f"  ...{i}/{len(cdsl_ids)}")
-    print(f"  {len(cdsl_events)} CDSL events loaded")
+    cdsl_events = dedupe_events(cdsl_events)
+    print(f"  {len(cdsl_events)} CDSL events loaded (after deduplication)")
 
     resolve_isin = build_company_resolver(cdsl_events)
 

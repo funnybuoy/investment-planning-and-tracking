@@ -8,8 +8,13 @@ from investplan.timing import mark
 from ledger_parsers.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
 from ledger_parsers.smallcase.parser import build_ticker_resolver, parse_order_email, smallcase_name
 
-CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
-SMALLCASE_QUERY = 'from:notifications@smallcase.com subject:"Your smallcase order for"'
+# Domain-level sender filters, not pinned to one exact subdomain/address —
+# confirmed real that Zerodha has used multiple sending subdomains for the
+# same report type (coinmailer.zerodha.net -> qmailer.zerodha.net for Coin
+# specifically); a subdomain-pinned query silently stops matching the
+# moment they switch again, with no error.
+CDSL_QUERY = 'from:cdslindia.co.in subject:"Transactions In Your Demat Account"'
+SMALLCASE_QUERY = 'from:smallcase.com subject:"Your smallcase order for"'
 
 # Hardcoded to you for now — same stage-1 scoping as pipeline.py.
 USER_ID = 1

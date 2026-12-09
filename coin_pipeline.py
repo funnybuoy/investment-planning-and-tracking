@@ -13,9 +13,22 @@ from ledger_parsers.coin.parser import (
 from ledger_parsers.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
 from ledger_parsers.models import Transaction
 
-CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
-ALLOTMENT_QUERY = 'from:coinmailer.zerodha.net subject:"Allotment Report"'
-REDEMPTION_QUERY = 'from:coinmailer.zerodha.net subject:"Redemption report"'
+# Sender filters are domain-level, not pinned to one exact subdomain —
+# confirmed real that Zerodha has used at least two different Coin-sending
+# subdomains (coinmailer.zerodha.net, then noreply-coin@qmailer.zerodha.net)
+# for the same report type; a subdomain-pinned query silently stops
+# matching the moment they switch, with no error. subject: stays the exact
+# phrase match — that's the real discriminator between email types, not
+# the sender subdomain.
+CDSL_QUERY = 'from:cdslindia.co.in subject:"Transactions In Your Demat Account"'
+# Allotment Report also arrives from alerts@mailer.zerodha.com — a
+# different top-level domain, not just another .zerodha.net subdomain
+# (confirmed real: 5 real allotments, Jan-Apr 2025, found only this way —
+# every one of them was sitting as a price-unknown cdsl_only placeholder
+# until this was added). Needs an explicit OR since .net and .com aren't
+# the same domain for Gmail's from: matching the way subdomains are.
+ALLOTMENT_QUERY = '(from:zerodha.net OR from:zerodha.com) subject:"Allotment Report"'
+REDEMPTION_QUERY = 'from:zerodha.net subject:"Redemption report"'
 
 # Hardcoded to you for now — same stage-1 scoping as pipeline.py.
 USER_ID = 1

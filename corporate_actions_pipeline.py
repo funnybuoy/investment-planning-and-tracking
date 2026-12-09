@@ -7,8 +7,13 @@ from ledger_parsers.corporate_actions.kfintech_cost_basis import parse_cost_basi
 from ledger_parsers.corporate_actions.matcher import build_corporate_actions
 from ledger_parsers.corporate_actions.zerodha_alerts import classify_alert
 
-CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
-ZERODHA_ALERTS_QUERY = "from:alerts@mailer.zerodha.com"
+# Domain-level sender filters, not pinned to one exact subdomain/address —
+# confirmed real that Zerodha has used multiple sending subdomains for the
+# same report type (coinmailer.zerodha.net -> qmailer.zerodha.net for Coin
+# specifically); a subdomain-pinned query silently stops matching the
+# moment they switch again, with no error.
+CDSL_QUERY = 'from:cdslindia.co.in subject:"Transactions In Your Demat Account"'
+ZERODHA_ALERTS_QUERY = "from:zerodha.com"
 # Unfiltered "from:kfintech.com" alone matches 578 emails in this account
 # (TDS notices, portfolio disclosures, etc.) to find just 1 real cost-basis
 # notice — parse_cost_basis_email() itself only produces output when "Cost

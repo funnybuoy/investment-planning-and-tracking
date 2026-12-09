@@ -8,8 +8,13 @@ from investplan.timing import mark
 from ledger_parsers.bse_alerts import build_company_resolver, parse_bse_trade_alert
 from ledger_parsers.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
 
-CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
-BSE_QUERY = 'from:mgrpt@bseindia.in subject:"Details of your BSE trade"'
+# Domain-level sender filters, not pinned to one exact subdomain/address —
+# confirmed real that Zerodha has used multiple sending subdomains for the
+# same report type (coinmailer.zerodha.net -> qmailer.zerodha.net for Coin
+# specifically); a subdomain-pinned query silently stops matching the
+# moment they switch again, with no error.
+CDSL_QUERY = 'from:cdslindia.co.in subject:"Transactions In Your Demat Account"'
+BSE_QUERY = 'from:bseindia.in subject:"Details of your BSE trade"'
 
 # Hardcoded to you for now — same stage-1 scoping as pipeline.py.
 USER_ID = 1

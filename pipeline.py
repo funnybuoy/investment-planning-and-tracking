@@ -11,10 +11,12 @@ from ledger_parsers.parsers.registry import parse_contract_note
 
 
 def _build_query(client_code: str) -> str:
-    return (
-        f'subject:"Combined Equity Contract Note for {client_code}" '
-        "(from:reportsmailer.zerodha.net OR from:qmailer.zerodha.net)"
-    )
+    # Domain-level sender filter, not an OR of the two specific subdomains
+    # seen so far (reportsmailer.zerodha.net, then qmailer.zerodha.net) —
+    # Zerodha has already changed this sending subdomain once; pinning to
+    # any fixed list of subdomains just repeats that same failure mode the
+    # next time it changes again, with no error.
+    return f'subject:"Combined Equity Contract Note for {client_code}" from:zerodha.net'
 
 
 RAW_DIR = "data/raw"

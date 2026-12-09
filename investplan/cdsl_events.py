@@ -2,7 +2,11 @@ from ledger_parsers.corporate_actions.cdsl import dedupe_events, parse_demat_tra
 
 from investplan import gmail_client
 
-CDSL_QUERY = 'from:services@cdslindia.co.in subject:"Transactions In Your Demat Account"'
+# Domain-level, not pinned to the exact services@ address — same
+# defensive reasoning as every other pipeline's queries (see their own
+# comments): a sender-pinned query silently stops matching the moment the
+# exact address changes, with no error.
+CDSL_QUERY = 'from:cdslindia.co.in subject:"Transactions In Your Demat Account"'
 
 
 def fetch_cdsl_events(service):

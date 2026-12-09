@@ -51,37 +51,55 @@ def _fetch_cdsl_events(service):
 
 
 def _fetch_classifications(service):
+    """
+    Returns (classifications, all_dates) — all_dates is {message_id: date}
+    for every email this query fetched, not just the actionable ones. Every
+    other pipeline writes a source_documents row for every message it
+    touches, success or failure, so an audit can trust "no row anywhere" to
+    mean "genuinely never looked at" — this one previously only recorded
+    the CDSL-side message_id of a matched corporate action, meaning every
+    email this query fetched (actionable or not) left no trace of its own
+    at all. Confirmed real: a real Allotment Report confirmation got pulled
+    in by this domain-wide query, discarded as non-actionable by
+    classify_alert, and was invisible to every audit for months.
+    """
     message_ids = gmail_client.search_all(service, ZERODHA_ALERTS_QUERY)
     print(f"Found {len(message_ids)} Zerodha alert emails")
     bodies, errors = gmail_client.get_message_bodies_parallel(service, message_ids, max_workers=10)
     if errors:
         raise next(iter(errors.values()))
     classifications = []
+    all_dates = {}
     for mid in message_ids:
         headers, plain, html = bodies[mid]
+        all_dates[mid] = _email_date(headers)
         classification = classify_alert(headers.get("Subject", ""), html or plain or "")
         if classification:
             classification["message_id"] = mid
-            classification["alert_date"] = _email_date(headers)
+            classification["alert_date"] = all_dates[mid]
             classifications.append(classification)
     print(f"  {len(classifications)} were actionable corporate-action confirmations")
-    return classifications
+    return classifications, all_dates
 
 
 def _fetch_cost_basis_entries(service):
+    """Returns (entries, all_dates) — see _fetch_classifications' docstring
+    for why every fetched message_id is returned, not just matched ones."""
     message_ids = gmail_client.search_all(service, KFINTECH_QUERY)
     print(f"Found {len(message_ids)} KFintech emails (scanning for cost-basis notices)")
     bodies, errors = gmail_client.get_message_bodies_parallel(service, message_ids, max_workers=10)
     if errors:
         raise next(iter(errors.values()))
     entries = []
+    all_dates = {}
     for mid in message_ids:
-        _headers, plain, html = bodies[mid]
+        headers, plain, html = bodies[mid]
+        all_dates[mid] = _email_date(headers)
         for entry in parse_cost_basis_email(plain or html or ""):
             entry["message_id"] = mid
             entries.append(entry)
     print(f"  {len(entries)} cost-basis allocation rows found")
-    return entries
+    return entries, all_dates
 
 
 def run(user_id=None, service=None, cdsl_events=None):
@@ -96,9 +114,9 @@ def run(user_id=None, service=None, cdsl_events=None):
         else:
             print(f"Using {len(cdsl_events)} pre-fetched CDSL events (shared across pipelines)")
     with timed_phase("fetch Zerodha alert classifications"):
-        classifications = _fetch_classifications(service)
+        classifications, alert_dates = _fetch_classifications(service)
     with timed_phase("fetch KFintech cost-basis entries"):
-        cost_basis_entries = _fetch_cost_basis_entries(service)
+        cost_basis_entries, kfintech_dates = _fetch_cost_basis_entries(service)
 
     conn = db.connect()
     transactions = db.get_transactions_for_user(conn, USER_ID)
@@ -117,6 +135,24 @@ def run(user_id=None, service=None, cdsl_events=None):
                 conn, USER_ID, mid, "cdsl_demat_alert", None, row["date"], row["date"], "parsed",
             )
             seen_docs.add(mid)
+
+    # Record every zerodha-alert and KFintech email fetched this run, not
+    # just the ones that turned out actionable — the gap this closes is
+    # real, not hypothetical: an Allotment Report confirmation pulled in by
+    # ZERODHA_ALERTS_QUERY's domain-wide match, discarded as non-actionable
+    # by classify_alert, left no trace anywhere before this. "non_actionable"
+    # is a legitimate, expected outcome (most alerts/KFintech mail isn't a
+    # corporate action or cost-basis notice) — distinct from "error", which
+    # still means something unexpected went wrong.
+    classified_mids = {c["message_id"] for c in classifications}
+    for mid, alert_date in alert_dates.items():
+        status = "parsed" if mid in classified_mids else "non_actionable"
+        db.record_source_document(conn, USER_ID, mid, "zerodha_alert", None, alert_date, alert_date, status)
+
+    cost_basis_mids = {e["message_id"] for e in cost_basis_entries}
+    for mid, kfintech_date in kfintech_dates.items():
+        status = "parsed" if mid in cost_basis_mids else "non_actionable"
+        db.record_source_document(conn, USER_ID, mid, "kfintech_notice", None, kfintech_date, kfintech_date, status)
 
     db.insert_corporate_actions(conn, USER_ID, matched)
     db.insert_cost_basis(conn, cost_basis_rows)

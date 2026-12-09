@@ -10,6 +10,7 @@ from ledger_parsers.coin.parser import (
     parse_allotment_report,
     parse_redemption_report,
     resolve_unresolved_by_folio,
+    resolve_unresolved_by_quantity,
 )
 from ledger_parsers.models import Transaction
 
@@ -102,8 +103,13 @@ def _coin_net_by_isin(*per_docs):
     return net
 
 
-def _fetch_coin_allotments(service, resolve_isin, isin_tokens, date_range_by_isin, redemption_per_doc):
-    """Two-pass: resolve by fund name first, then retry failures via folio_no."""
+def _fetch_coin_allotments(service, resolve_isin, isin_tokens, date_range_by_isin, redemption_per_doc,
+                            cdsl_credit_lots_by_isin):
+    """Three-pass: resolve by fund name first, then retry failures via
+    folio_no, then by exact CDSL quantity match (see
+    resolve_unresolved_by_quantity — catches an AMC being inconsistent
+    about a qualifier word across its own emails, which no amount of
+    name/folio tuning can fix since the problem is the input text itself)."""
     ids = gmail_client.search_all(service, ALLOTMENT_QUERY)
     print(f"\nFound {len(ids)} Allotment Report emails")
     bodies, fetch_errors = gmail_client.get_message_bodies_parallel(service, ids, max_workers=10)
@@ -138,31 +144,54 @@ def _fetch_coin_allotments(service, resolve_isin, isin_tokens, date_range_by_isi
     # below, after token+date disambiguation has already failed.
     coin_net_by_isin = _coin_net_by_isin(per_doc, redemption_per_doc)
 
-    still_unresolved = []
+    after_folio = []
     for mid, row in pending_unresolved:
         t, charges = resolve_unresolved_by_folio(
             row, mid, folio_to_isins, isin_tokens, date_range_by_isin, coin_net_by_isin,
         )
         if t is None:
-            still_unresolved.append(row["fund_name"])
+            after_folio.append((mid, row))
             continue
         txns, charges_list = per_doc.setdefault(mid, ([], []))
         txns.append(t)
         charges_list.append(charges)
     if pending_unresolved:
-        print(f"\nFolio-based second pass: resolved {len(pending_unresolved) - len(still_unresolved)}"
+        print(f"\nFolio-based second pass: resolved {len(pending_unresolved) - len(after_folio)}"
               f" of {len(pending_unresolved)} previously-unresolved allotment rows")
+
+    still_unresolved = []
+    for mid, row in after_folio:
+        isin = resolve_unresolved_by_quantity(row["units"], row["date"], cdsl_credit_lots_by_isin)
+        if isin is None:
+            still_unresolved.append(row["fund_name"])
+            continue
+        t = Transaction(
+            date=row["date"], isin=isin, symbol=row["fund_name"], side="BUY",
+            quantity=row["units"], price=row["nav"], net_amount=-row["amount"],
+            source_format="coin_allotment", contract_note_id=mid,
+        )
+        charges = {"stamp_duty": row["stamp_duty"], "exit_load": None, "stt": None}
+        txns, charges_list = per_doc.setdefault(mid, ([], []))
+        txns.append(t)
+        charges_list.append(charges)
+    if after_folio:
+        print(f"Quantity-based third pass: resolved {len(after_folio) - len(still_unresolved)}"
+              f" of {len(after_folio)} still-unresolved allotment rows")
 
     return per_doc, still_unresolved, failures
 
 
-def _fetch_coin_redemptions(service, resolve_isin):
+def _fetch_coin_redemptions(service, resolve_isin, cdsl_debit_lots_by_isin):
+    """Two-pass: resolve by fund name first, then by exact CDSL quantity
+    match (see resolve_unresolved_by_quantity) — redemption reports never
+    include a folio number, so there's no folio-based second pass here the
+    way there is for allotments; this is this format's only fallback."""
     ids = gmail_client.search_all(service, REDEMPTION_QUERY)
     print(f"\nFound {len(ids)} Redemption report emails")
     bodies, fetch_errors = gmail_client.get_message_bodies_parallel(service, ids, max_workers=10)
 
     per_doc = {}
-    unresolved_funds = []
+    pending_unresolved = []  # (message_id, unresolved_row)
     failures = []
 
     for i, mid in enumerate(ids, 1):
@@ -177,11 +206,31 @@ def _fetch_coin_redemptions(service, resolve_isin):
                 subject, html or plain or "", mid, resolve_isin
             )
             per_doc[mid] = (transactions, charges_list)
-            unresolved_funds.extend(unresolved)
+            for row in unresolved:
+                pending_unresolved.append((mid, row))
             print(f"[redemption {i}/{len(ids)}] {mid}: {len(transactions)} resolved, {len(unresolved)} unresolved")
         except Exception as e:
             failures.append((mid, str(e)))
             print(f"[redemption {i}/{len(ids)}] {mid}: ERROR — {e}")
+
+    unresolved_funds = []
+    for mid, row in pending_unresolved:
+        isin = resolve_unresolved_by_quantity(row["units"], row["date"], cdsl_debit_lots_by_isin)
+        if isin is None:
+            unresolved_funds.append(row["fund_name"])
+            continue
+        t = Transaction(
+            date=row["date"], isin=isin, symbol=row["fund_name"], side="SELL",
+            quantity=row["units"], price=row["nav"], net_amount=row["amount"],
+            source_format="coin_redemption", contract_note_id=mid,
+        )
+        charges = {"stamp_duty": None, "exit_load": row["exit_load"], "stt": row["stt"]}
+        txns, charges_list = per_doc.setdefault(mid, ([], []))
+        txns.append(t)
+        charges_list.append(charges)
+    if pending_unresolved:
+        print(f"\nQuantity-based second pass: resolved {len(pending_unresolved) - len(unresolved_funds)}"
+              f" of {len(pending_unresolved)} previously-unresolved redemption rows")
 
     return per_doc, unresolved_funds, failures
 
@@ -374,15 +423,27 @@ def run(user_id=None, service=None, cdsl_events=None):
                   f"{len(cdsl_mf_events)} are mutual-fund (INF-prefixed)")
     resolve_isin, isin_tokens, date_range_by_isin = build_fund_resolver(all_cdsl_events)
 
+    # Quantity-based last-resort resolution pool (see
+    # resolve_unresolved_by_quantity) — every CDSL MF event's own (date,
+    # quantity), keyed by isin and CREDIT/DEBIT side, independent of fund
+    # name or folio entirely.
+    cdsl_credit_lots_by_isin: dict[str, list] = {}
+    cdsl_debit_lots_by_isin: dict[str, list] = {}
+    for e in cdsl_mf_events:
+        pool = cdsl_credit_lots_by_isin if e["side"] == "CREDIT" else cdsl_debit_lots_by_isin
+        pool.setdefault(e["isin"], []).append((e["event_datetime"].date(), e["quantity"]))
+
     # Redemptions fetched first — they don't depend on allotment-built folio
     # data, and the allotment pass's negative-balance fallback needs their
     # SELL quantities already in hand (see _coin_net_by_isin).
     with timed_phase("fetch Coin redemptions"):
-        redemption_per_doc, unresolved_redemption_funds, redemption_failures = _fetch_coin_redemptions(service, resolve_isin)
+        redemption_per_doc, unresolved_redemption_funds, redemption_failures = _fetch_coin_redemptions(
+            service, resolve_isin, cdsl_debit_lots_by_isin
+        )
 
     with timed_phase("fetch Coin allotments"):
         allotment_per_doc, unresolved_allotment_funds, allotment_failures = _fetch_coin_allotments(
-            service, resolve_isin, isin_tokens, date_range_by_isin, redemption_per_doc
+            service, resolve_isin, isin_tokens, date_range_by_isin, redemption_per_doc, cdsl_credit_lots_by_isin
         )
 
     coin_per_doc = {**allotment_per_doc, **redemption_per_doc}

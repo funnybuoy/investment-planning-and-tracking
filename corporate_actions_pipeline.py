@@ -1,18 +1,22 @@
 from email.utils import parsedate_to_datetime
 
+from investplan import cdsl_events as cdsl_events_mod
 from investplan import db, gmail_client
 from investplan.timing import timed_phase
-from ledger_parsers.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
 from ledger_parsers.corporate_actions.kfintech_cost_basis import parse_cost_basis_email
 from ledger_parsers.corporate_actions.matcher import build_corporate_actions
 from ledger_parsers.corporate_actions.zerodha_alerts import classify_alert
 
-# Domain-level sender filters, not pinned to one exact subdomain/address —
-# confirmed real that Zerodha has used multiple sending subdomains for the
-# same report type (coinmailer.zerodha.net -> qmailer.zerodha.net for Coin
-# specifically); a subdomain-pinned query silently stops matching the
-# moment they switch again, with no error.
-CDSL_QUERY = 'from:cdslindia.co.in subject:"Transactions In Your Demat Account"'
+# CDSL_QUERY itself now lives only in investplan/cdsl_events.py — this
+# file's own CDSL fetching always delegates there (see _fetch_cdsl_events)
+# rather than keeping a second copy of the same query string that could
+# drift out of sync with it.
+#
+# Domain-level sender filter below, not pinned to one exact subdomain/
+# address — confirmed real that Zerodha has used multiple sending
+# subdomains for the same report type (coinmailer.zerodha.net ->
+# qmailer.zerodha.net for Coin specifically); a subdomain-pinned query
+# silently stops matching the moment they switch again, with no error.
 ZERODHA_ALERTS_QUERY = "from:zerodha.com"
 # Unfiltered "from:kfintech.com" alone matches 578 emails in this account
 # (TDS notices, portfolio disclosures, etc.) to find just 1 real cost-basis
@@ -33,21 +37,9 @@ def _email_date(headers):
 
 
 def _fetch_cdsl_events(service):
-    message_ids = gmail_client.search_all(service, CDSL_QUERY)
-    print(f"Found {len(message_ids)} CDSL demat-transaction emails")
-    bodies, errors = gmail_client.get_message_bodies_parallel(service, message_ids, max_workers=10)
-    if errors:
-        raise next(iter(errors.values()))
-    events = []
-    for mid in message_ids:
-        _headers, plain, html = bodies[mid]
-        for event in parse_demat_transactions_email(html or plain or ""):
-            event["message_id"] = mid
-            events.append(event)
-    deduped = dedupe_events(events)
-    print(f"  {len(events)} individual debit/credit rows extracted "
-          f"({len(events) - len(deduped)} exact duplicates removed)")
-    return deduped
+    """Standalone fallback — see coin_pipeline.py's _fetch_cdsl_mf_events
+    for why this delegates to the one shared implementation."""
+    return cdsl_events_mod.fetch_cdsl_events(service, USER_ID)
 
 
 def _fetch_classifications(service):

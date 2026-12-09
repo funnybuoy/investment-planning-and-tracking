@@ -2,6 +2,7 @@ from datetime import datetime
 
 import psycopg2
 
+from investplan import cdsl_events as cdsl_events_mod
 from investplan import db, gmail_client
 from investplan.timing import timed_phase
 from ledger_parsers.coin.parser import (
@@ -10,17 +11,20 @@ from ledger_parsers.coin.parser import (
     parse_redemption_report,
     resolve_unresolved_by_folio,
 )
-from ledger_parsers.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
 from ledger_parsers.models import Transaction
 
-# Sender filters are domain-level, not pinned to one exact subdomain —
+# CDSL_QUERY itself now lives only in investplan/cdsl_events.py — this
+# file's own CDSL fetching always delegates there (see _fetch_cdsl_mf_events)
+# rather than keeping a second copy of the same query string that could
+# drift out of sync with it.
+#
+# Sender filters below are domain-level, not pinned to one exact subdomain —
 # confirmed real that Zerodha has used at least two different Coin-sending
 # subdomains (coinmailer.zerodha.net, then noreply-coin@qmailer.zerodha.net)
 # for the same report type; a subdomain-pinned query silently stops
 # matching the moment they switch, with no error. subject: stays the exact
 # phrase match — that's the real discriminator between email types, not
 # the sender subdomain.
-CDSL_QUERY = 'from:cdslindia.co.in subject:"Transactions In Your Demat Account"'
 # Allotment Report also arrives from alerts@mailer.zerodha.com — a
 # different top-level domain, not just another .zerodha.net subdomain
 # (confirmed real: 5 real allotments, Jan-Apr 2025, found only this way —
@@ -63,21 +67,16 @@ def _write_result(message_id, document_type, status, error_message, transactions
 
 
 def _fetch_cdsl_mf_events(service):
-    cdsl_ids = gmail_client.search_all(service, CDSL_QUERY)
-    print(f"Fetching {len(cdsl_ids)} CDSL emails...")
-    bodies, errors = gmail_client.get_message_bodies_parallel(service, cdsl_ids, max_workers=10)
-    if errors:
-        raise next(iter(errors.values()))
-    events = []
-    for mid in cdsl_ids:
-        _headers, plain, html = bodies[mid]
-        for e in parse_demat_transactions_email(html or plain or ""):
-            e["message_id"] = mid
-            events.append(e)
-    deduped = dedupe_events(events)
-    print(f"  {len(events)} CDSL events ({len(events) - len(deduped)} exact duplicates removed)")
+    """
+    Standalone fallback (used only when run() isn't given a pre-fetched
+    cdsl_events list) — delegates to the one shared fetch+parse+dedupe+
+    record implementation instead of keeping its own duplicate copy, so
+    there's exactly one place that writes the per-message source_documents
+    completeness record.
+    """
+    deduped = cdsl_events_mod.fetch_cdsl_events(service, USER_ID)
     mf_events = [e for e in deduped if e["isin"].startswith("INF")]
-    print(f"  {len(mf_events)} are mutual-fund (INF-prefixed) events")
+    print(f"  {len(deduped)} CDSL events loaded; {len(mf_events)} are mutual-fund (INF-prefixed)")
     return mf_events, deduped  # deduped (all, unfiltered) needed to build the fund-name resolver
 
 

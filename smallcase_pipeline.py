@@ -3,17 +3,20 @@ from dataclasses import replace
 
 import psycopg2
 
+from investplan import cdsl_events as cdsl_events_mod
 from investplan import db, gmail_client
 from investplan.timing import mark
-from ledger_parsers.corporate_actions.cdsl import dedupe_events, parse_demat_transactions_email
 from ledger_parsers.smallcase.parser import build_ticker_resolver, parse_order_email, smallcase_name
 
-# Domain-level sender filters, not pinned to one exact subdomain/address —
-# confirmed real that Zerodha has used multiple sending subdomains for the
-# same report type (coinmailer.zerodha.net -> qmailer.zerodha.net for Coin
-# specifically); a subdomain-pinned query silently stops matching the
-# moment they switch again, with no error.
-CDSL_QUERY = 'from:cdslindia.co.in subject:"Transactions In Your Demat Account"'
+# CDSL_QUERY itself now lives only in investplan/cdsl_events.py — this
+# file's own CDSL fetching always delegates there rather than keeping a
+# second copy of the same query string that could drift out of sync.
+#
+# Domain-level sender filter below, not pinned to one exact subdomain/
+# address — confirmed real that Zerodha has used multiple sending
+# subdomains for the same report type (coinmailer.zerodha.net ->
+# qmailer.zerodha.net for Coin specifically); a subdomain-pinned query
+# silently stops matching the moment they switch again, with no error.
 SMALLCASE_QUERY = 'from:smallcase.com subject:"Your smallcase order for"'
 
 # Hardcoded to you for now — same stage-1 scoping as pipeline.py.
@@ -78,18 +81,10 @@ def run(user_id=None, service=None, cdsl_events=None):
     print(f"Loaded {sum(existing_pool.values())} existing contract-note share-units for dedup")
 
     if cdsl_events is None:
-        cdsl_ids = gmail_client.search_all(service, CDSL_QUERY)
-        print(f"Fetching {len(cdsl_ids)} CDSL emails to build the secondary ticker resolver...")
-        mark(f"START fetch {len(cdsl_ids)} CDSL emails")
-        bodies, errors = gmail_client.get_message_bodies_parallel(service, cdsl_ids, max_workers=10)
-        if errors:
-            raise next(iter(errors.values()))
-        cdsl_events = []
-        for mid in cdsl_ids:
-            _headers, plain, html = bodies[mid]
-            cdsl_events.extend(parse_demat_transactions_email(html or plain or ""))
+        print("Fetching CDSL emails to build the secondary ticker resolver...")
+        mark("START fetch CDSL emails")
+        cdsl_events = cdsl_events_mod.fetch_cdsl_events(service, USER_ID)
         mark("END   fetch CDSL emails")
-        cdsl_events = dedupe_events(cdsl_events)
         print(f"  {len(cdsl_events)} CDSL events loaded (after deduplication)")
     else:
         print(f"Using {len(cdsl_events)} pre-fetched CDSL events (shared across pipelines)")

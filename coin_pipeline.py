@@ -224,13 +224,16 @@ def _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc, existing_pool):
     and charges. For each Coin transaction, look for a CDSL event at the same
     (isin, side) within MATCH_WINDOW_DAYS whose quantity still has enough
     remaining in its pool — if found, that Coin row's price/charges attach to
-    it and the CDSL quantity is consumed; if not, the Coin row represents
-    units CDSL has no record of at all (confirmed real: an account's very
-    earliest purchases can predate reliable CDSL coverage) and is kept as its
-    own ledger entry. CDSL quantity left unconsumed at the end is first
-    offered to `existing_pool` (see _load_existing_pool) — a trade some
-    other pipeline already recorded — before becoming its own price-unknown
-    entry (source_format='cdsl_only') rather than being dropped or guessed at.
+    it and the CDSL quantity is consumed; if not, a second pass tries the
+    SUM of every still-unmatched same-day (isin, side) Coin row against one
+    CDSL lot (see below) before concluding the Coin row represents units
+    CDSL has no record of at all (confirmed real: an account's very
+    earliest purchases can predate reliable CDSL coverage) and keeping it
+    as its own ledger entry. CDSL quantity left unconsumed at the end is
+    first offered to `existing_pool` (see _load_existing_pool) — a trade
+    some other pipeline already recorded — before becoming its own
+    price-unknown entry (source_format='cdsl_only') rather than being
+    dropped or guessed at.
     """
     # pool: (isin, side) -> list of [date, quantity_remaining, message_id], oldest first.
     # Normalize CDSL's CREDIT/DEBIT to Coin's BUY/SELL so the two line up.
@@ -242,28 +245,67 @@ def _merge_cdsl_and_coin(cdsl_mf_events, coin_per_doc, existing_pool):
     for lots in pool.values():
         lots.sort(key=lambda lot: lot[0])
 
+    # Flattened [message_id, transaction, charges, date, matched] rows, not
+    # grouped by document yet — a second pass below needs to regroup these
+    # by (isin, side, date) across documents, not just match one at a time
+    # within each.
+    all_coin = []
+    for mid, (transactions, charges_list) in coin_per_doc.items():
+        for t, charges in zip(transactions, charges_list):
+            all_coin.append([mid, t, charges, datetime.strptime(t.date, "%Y-%m-%d").date(), False])
+
+    # Pass 1: exact 1:1 match, as before.
+    for row in all_coin:
+        _mid, t, _charges, t_date, _matched = row
+        for lot in pool.get((t.isin, t.side), []):
+            lot_date, remaining, _cdsl_mid = lot
+            if remaining <= 0:
+                continue
+            if abs((lot_date - t_date).days) <= MATCH_WINDOW_DAYS and abs(remaining - t.quantity) < 0.01:
+                lot[1] = 0.0  # fully consumed by this Coin row
+                row[4] = True
+                break
+
+    # Pass 2: an Allotment Report sometimes splits one real purchase across
+    # several same-day rows (e.g. two separate orders settling together),
+    # which CDSL reports as a single combined credit — no individual row's
+    # quantity then matches any CDSL lot 1:1, even though their SUM does.
+    # Confirmed real: Mirae Asset Emerging Bluechip Fund's entire reported
+    # holding (687.609 units, across 10 separate dates) turned out to be
+    # exactly this — every group's rows summed to precisely the one CDSL
+    # lot neither row alone could match, each wrongly treated as "CDSL has
+    # no record of this" and duplicated as its own cdsl_only entry for the
+    # group's full total. Only tried for groups with more than one
+    # still-unmatched row — a lone unmatched row is already covered by
+    # pass 1 and a group of 1 can't be a split-row case by definition.
+    groups = {}
+    for row in all_coin:
+        if row[4]:
+            continue
+        _mid, t, _charges, t_date, _matched = row
+        groups.setdefault((t.isin, t.side, t_date), []).append(row)
+    for (isin, side, t_date), rows in groups.items():
+        if len(rows) < 2:
+            continue
+        group_qty = sum(row[1].quantity for row in rows)
+        for lot in pool.get((isin, side), []):
+            lot_date, remaining, _cdsl_mid = lot
+            if remaining <= 0:
+                continue
+            if abs((lot_date - t_date).days) <= MATCH_WINDOW_DAYS and abs(remaining - group_qty) < 0.01:
+                lot[1] = 0.0
+                for row in rows:
+                    row[4] = True
+                break
+
     final_by_doc = {}  # message_id -> (transactions, charges_list), coin-sourced rows
     unmatched_coin_gap_count = 0
-
-    for mid, (transactions, charges_list) in coin_per_doc.items():
-        kept_t, kept_c = [], []
-        for t, charges in zip(transactions, charges_list):
-            lots = pool.get((t.isin, t.side), [])
-            t_date = datetime.strptime(t.date, "%Y-%m-%d").date()
-            matched = False
-            for lot in lots:
-                lot_date, remaining, _cdsl_mid = lot
-                if remaining <= 0:
-                    continue
-                if abs((lot_date - t_date).days) <= MATCH_WINDOW_DAYS and abs(remaining - t.quantity) < 0.01:
-                    lot[1] = 0.0  # fully consumed by this Coin row
-                    matched = True
-                    break
-            kept_t.append(t)
-            kept_c.append(charges)
-            if not matched:
-                unmatched_coin_gap_count += 1
-        final_by_doc[mid] = (kept_t, kept_c)
+    for mid, t, charges, _t_date, matched in all_coin:
+        txns, chgs = final_by_doc.setdefault(mid, ([], []))
+        txns.append(t)
+        chgs.append(charges)
+        if not matched:
+            unmatched_coin_gap_count += 1
 
     # Whatever's left in the CDSL pool had no matching Coin email at all —
     # price/charges are genuinely unknown, flagged via source_format. Every

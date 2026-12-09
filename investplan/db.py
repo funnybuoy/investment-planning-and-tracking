@@ -58,8 +58,35 @@ def get_kite_client_code(conn, user_id: int) -> str:
         )
         row = cur.fetchone()
         if row is None:
-            raise ValueError(f"No Kite identity linked for user_id={user_id} — run kite_auth.login_and_sync() first")
+            raise ValueError(
+                f"No Kite identity linked for user_id={user_id} — provide it via the web "
+                "onboarding flow or run kite_auth.login_and_sync() (local CLI, your own account only)"
+            )
         return row[0]
+
+
+def upsert_kite_client_code(conn, user_id: int, client_code: str):
+    """
+    Links a self-reported Zerodha client code (UCC) to this user — not
+    OAuth-verified the way upsert_identity's callers are (real Kite
+    Connect login needs a paid developer subscription and, unlike
+    Google's `state` parameter, has no way to pass back which of our
+    users initiated it); just typed in by the user themselves, same trust
+    level as PAN. Deliberately not ON CONFLICT on auth_identities'
+    (provider, provider_identifier) unique constraint alone — that
+    constraint has nothing to do with (user_id, provider), so if a user
+    corrects an earlier typo, the stale row needs to be removed first, or
+    get_kite_client_code could keep returning the old, wrong code.
+    """
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM auth_identities WHERE user_id = %s AND provider = 'kite'", (user_id,))
+        cur.execute(
+            """INSERT INTO auth_identities (user_id, provider, provider_identifier, verified)
+               VALUES (%s, 'kite', %s, false)
+               ON CONFLICT (provider, provider_identifier) DO UPDATE SET user_id = EXCLUDED.user_id, linked_at = now()""",
+            (user_id, client_code),
+        )
+        conn.commit()
 
 
 def upsert_identity(conn, provider: str, provider_identifier: str, email: str, display_name: str):
